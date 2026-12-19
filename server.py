@@ -1,0 +1,1330 @@
+#!/usr/bin/env python3
+"""
+server.py
+Standalone 100% offline local web GUI server for TripoSG Studio (cross-GPU, cross-OS).
+
+Provides:
+  - Front/Back drag-and-drop concept image slots with auto white-background RGBA cutout
+  - Persistent warm TripoSG worker (CUDA / ROCm / XPU / MPS / CPU) with Cancel & Unload GPU
+  - Blender 4+/5+ project-bake (Creature/Prop defaults, Box/Front-Back UV, Pivot, optional PS1 Look)
+  - 10-preset decoupled auto-rigging (biped, tail, wings, quadruped, avian, arachnid, serpent, prop hinge/root)
+  - Multi-clip auto-animation baker + external .glb/.gltf/.fbx quaternion retargeter
+  - Live Three.js WebGL2 viewport with universal multi-source lighting & AnimationMixer player
+"""
+
+from __future__ import annotations
+
+import argparse
+import atexit
+import base64
+import datetime as dt
+import io
+import json
+import mimetypes
+import os
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+HERE = Path(__file__).resolve().parent
+STATIC_DIR = HERE / "static"
+STORAGE_DIR = Path(os.environ.get("TRIPOSG_OUTPUT_DIR") or (HERE / "output")).resolve()
+WORKER_PY = HERE / "worker.py"
+REQ_DEVICE = os.environ.get("TRIPOSG_DEVICE", "auto").strip().lower() or "auto"
+REQ_DTYPE = os.environ.get("TRIPOSG_DTYPE", "auto").strip().lower() or "auto"
+
+
+def _resolve_worker_python() -> Path:
+    env_py = os.environ.get("TRIPOSG_VENV_PYTHON", "").strip()
+    if env_py and Path(env_py).is_file():
+        return Path(env_py)
+    for cand in (
+        HERE / ".venv" / "Scripts" / "python.exe",
+        HERE / ".venv" / "bin" / "python",
+        HERE / ".venv_xpu" / "Scripts" / "python.exe",
+        HERE / ".venv_xpu" / "bin" / "python",
+    ):
+        if cand.is_file():
+            return cand
+    return Path(sys.executable)
+
+
+VENV_PY = _resolve_worker_python()
+
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+from rigging import VALID_PRESETS as RIG_PRESETS, VALID_RIG_MODES as RIG_MODES, rig_mesh
+from animator import DEFAULT_CLIPS as ANIM_DEFAULT_CLIPS, VALID_CLIPS as ANIM_VALID_CLIPS, animate_mesh
+from baker import optimize_glb, project_bake
+
+SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,96}$")
+ALLOWED_KEYS = {"baked", "raw", "rigged", "animated", "front", "back", "atlas"}
+
+mimetypes.add_type("application/javascript", ".js")
+mimetypes.add_type("application/javascript", ".mjs")
+mimetypes.add_type("text/css", ".css")
+mimetypes.add_type("model/gltf-binary", ".glb")
+mimetypes.add_type("image/png", ".png")
+mimetypes.add_type("image/jpeg", ".jpg")
+mimetypes.add_type("image/webp", ".webp")
+
+JOB_LOCK = threading.Lock()
+JOB_STATE: Dict[str, Any] = {
+    "status": "idle",  # idle | running | done | error | canceled
+    "kind": None,      # generate | rebake | rig | animate
+    "stage": "Ready",
+    "progress": 0,
+    "model_id": None,
+    "started_at": None,
+    "finished_at": None,
+    "error": None,
+    "logs": [],
+}
+
+DOCTOR_CACHE: Optional[Dict[str, Any]] = None
+DOCTOR_LOCK = threading.Lock()
+CANCEL_EVENT = threading.Event()
+ACTIVE_PROC_LOCK = threading.Lock()
+ACTIVE_PROC: Optional[subprocess.Popen[str]] = None
+EVENT_PREFIX = "__TRIPOSG_EVENT__:"
+
+
+def _worker_env() -> Dict[str, str]:
+    env = os.environ.copy()
+    env.setdefault("HF_HOME", str(HERE / ".hf_cache"))
+    env.setdefault("U2NET_HOME", str(HERE / ".u2net_cache"))
+    env.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+    env["PYTHONUNBUFFERED"] = "1"
+    tmp_dir = HERE / ".tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    env.setdefault("TEMP", str(tmp_dir))
+    env.setdefault("TMP", str(tmp_dir))
+    if env.get("SSL_CERT_FILE") and not env.get("REQUESTS_CA_BUNDLE"):
+        env["REQUESTS_CA_BUNDLE"] = env["SSL_CERT_FILE"]
+    return env
+
+
+def _set_active_proc(proc: Optional[subprocess.Popen[str]]) -> None:
+    global ACTIVE_PROC
+    with ACTIVE_PROC_LOCK:
+        ACTIVE_PROC = proc
+
+
+def _terminate_proc(proc: Optional[subprocess.Popen[str]]) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=2.0)
+    except Exception:
+        pass
+
+
+class _JobCanceledError(RuntimeError):
+    pass
+
+
+class WarmWorker:
+    """Persistent TripoSG worker daemon so imports & model weights stay warm across generations."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.proc: Optional[subprocess.Popen[str]] = None
+        self.loaded: bool = False
+
+    def _reset_locked(self) -> None:
+        p = self.proc
+        self.proc = None
+        self.loaded = False
+        if p is not None:
+            _terminate_proc(p)
+
+    def ensure_started(self, on_line=None) -> subprocess.Popen[str]:
+        if self.proc is not None and self.proc.poll() is None:
+            return self.proc
+        self.loaded = False
+        cmd = [
+            str(VENV_PY), "-u", str(WORKER_PY),
+            "--mode", "serve",
+            "--device", REQ_DEVICE,
+            "--dtype", REQ_DTYPE,
+        ]
+        _append_log("$ " + " ".join(cmd))
+        kwargs: Dict[str, Any] = {
+            "cwd": str(HERE),
+            "env": _worker_env(),
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.STDOUT,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "bufsize": 1,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x00004000)
+        proc = subprocess.Popen(cmd, **kwargs)
+        self.proc = proc
+        _set_active_proc(proc)
+        try:
+            assert proc.stdout is not None
+            while True:
+                if CANCEL_EVENT.is_set():
+                    raise _JobCanceledError("Canceled while starting TripoSG worker.")
+                line = proc.stdout.readline()
+                if not line:
+                    rc = proc.poll()
+                    raise RuntimeError(f"TripoSG warm worker exited during startup (exit={rc}).")
+                if line.startswith(EVENT_PREFIX):
+                    ev = json.loads(line[len(EVENT_PREFIX):].strip())
+                    if not ev.get("ok"):
+                        raise RuntimeError(ev.get("error") or "TripoSG warm worker failed to start.")
+                    self.loaded = bool(ev.get("loaded", False))
+                    break
+                _append_log(line)
+                if on_line:
+                    on_line(line)
+        except Exception:
+            self._reset_locked()
+            _set_active_proc(None)
+            raise
+        return proc
+
+    def generate(self, payload: Dict[str, Any], on_line=None) -> Dict[str, Any]:
+        with self.lock:
+            if CANCEL_EVENT.is_set():
+                raise _JobCanceledError("Job canceled.")
+            proc = self.ensure_started(on_line=on_line)
+            _set_active_proc(proc)
+            try:
+                assert proc.stdin is not None and proc.stdout is not None
+                req = {"cmd": "generate", **payload}
+                proc.stdin.write(json.dumps(req, ensure_ascii=False) + "\n")
+                proc.stdin.flush()
+                while True:
+                    if CANCEL_EVENT.is_set():
+                        raise _JobCanceledError("Job canceled.")
+                    line = proc.stdout.readline()
+                    if not line:
+                        if CANCEL_EVENT.is_set():
+                            raise _JobCanceledError("Job canceled.")
+                        rc = proc.poll()
+                        self._reset_locked()
+                        raise RuntimeError(f"TripoSG warm worker exited unexpectedly (exit={rc}).")
+                    if line.startswith(EVENT_PREFIX):
+                        ev = json.loads(line[len(EVENT_PREFIX):].strip())
+                        self.loaded = bool(ev.get("loaded", self.loaded))
+                        if not ev.get("ok"):
+                            raise RuntimeError(ev.get("error") or "TripoSG generation failed.")
+                        return ev.get("summary") or {}
+                    _append_log(line)
+                    if on_line:
+                        on_line(line)
+            except _JobCanceledError:
+                self._reset_locked()
+                raise
+            except (BrokenPipeError, OSError) as e:
+                self._reset_locked()
+                raise RuntimeError(f"Warm worker pipe broken: {e}") from e
+            finally:
+                _set_active_proc(None)
+
+    def unload(self) -> None:
+        with self.lock:
+            p = self.proc
+            self.proc = None
+            self.loaded = False
+            if p is not None and p.poll() is None:
+                try:
+                    if p.stdin is not None:
+                        p.stdin.write('{"cmd":"quit"}\n')
+                        p.stdin.flush()
+                    p.wait(timeout=4.0)
+                except Exception:
+                    _terminate_proc(p)
+
+    def cancel_active(self) -> None:
+        CANCEL_EVENT.set()
+        with ACTIVE_PROC_LOCK:
+            p = ACTIVE_PROC
+        if p is not None:
+            if p is self.proc:
+                self.loaded = False
+                self.proc = None
+            _terminate_proc(p)
+
+
+WARM_WORKER = WarmWorker()
+atexit.register(WARM_WORKER.unload)
+
+
+def _slugify(name: str) -> str:
+    s = re.sub(r"[^a-zA-Z0-9]+", "_", (name or "").strip().lower()).strip("_")
+    return s[:40] or "model"
+
+
+def _append_log(line: str) -> None:
+    clean = line.rstrip("\r\n")
+    if not clean:
+        return
+    with JOB_LOCK:
+        JOB_STATE["logs"].append(clean)
+        if len(JOB_STATE["logs"]) > 260:
+            JOB_STATE["logs"] = JOB_STATE["logs"][-260:]
+
+
+def _set_job(**kwargs: Any) -> None:
+    with JOB_LOCK:
+        JOB_STATE.update(kwargs)
+
+
+def _decode_data_url_to_png(data_url: str, dest: Path) -> Tuple[int, int]:
+    from PIL import Image
+
+    if "," in data_url:
+        _header, b64 = data_url.split(",", 1)
+    else:
+        b64 = data_url
+    raw = base64.b64decode(b64)
+    img = Image.open(io.BytesIO(raw))
+    img = img.convert("RGBA") if img.mode in ("RGBA", "LA", "P") else img.convert("RGB")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    img.save(dest, format="PNG")
+    return img.size
+
+
+def _maybe_make_white_cutout(src_png: Path, out_rgba: Path) -> Path:
+    import cv2
+    import numpy as np
+    from PIL import Image
+
+    img = Image.open(src_png).convert("RGBA")
+    arr = np.asarray(img)
+    alpha = arr[:, :, 3]
+    if float((alpha < 250).mean()) >= 0.01:
+        return src_png
+
+    rgb = arr[:, :, :3]
+    max_c = rgb.max(axis=2)
+    min_c = rgb.min(axis=2)
+    sat = max_c.astype(np.int16) - min_c.astype(np.int16)
+    cand_bg = ((min_c >= 232) & (sat <= 18)).astype(np.uint8)
+
+    border_px = np.concatenate([cand_bg[0, :], cand_bg[-1, :], cand_bg[:, 0], cand_bg[:, -1]])
+    if float(border_px.mean()) < 0.72:
+        return src_png
+
+    _, labels = cv2.connectedComponents(cand_bg, connectivity=4)
+    border_labels = (
+        set(np.unique(labels[0, :]).tolist())
+        | set(np.unique(labels[-1, :]).tolist())
+        | set(np.unique(labels[:, 0]).tolist())
+        | set(np.unique(labels[:, -1]).tolist())
+    )
+    border_labels.discard(0)
+    fg = ~np.isin(labels, list(border_labels))
+    fg_ratio = float(fg.mean())
+    if fg_ratio < 0.03 or fg_ratio > 0.92:
+        return src_png
+
+    rgba = np.dstack([rgb, np.where(fg, 255, 0).astype(np.uint8)])
+    Image.fromarray(rgba, mode="RGBA").save(out_rgba, format="PNG")
+    return out_rgba
+
+
+def _inspect_glb_quick(glb_path: Path) -> Dict[str, Any]:
+    out: Dict[str, Any] = {
+        "bytes": 0, "triangles": 0, "vertices": 0, "materials": 0,
+        "textures": 0, "bones": 0, "animations": [], "height_m": 0.0,
+    }
+    if not glb_path.is_file():
+        return out
+    try:
+        out["bytes"] = glb_path.stat().st_size
+        with glb_path.open("rb") as f:
+            header = f.read(12)
+            if len(header) < 12:
+                return out
+            magic, _ver, _length = struct.unpack("<4sII", header)
+            if magic != b"glTF":
+                return out
+            clen, ctype = struct.unpack("<I4s", f.read(8))
+            if ctype != b"JSON":
+                return out
+            gltf = json.loads(f.read(clen).decode("utf-8", errors="replace"))
+        accessors = gltf.get("accessors", [])
+        tris = 0
+        verts = 0
+        min_y = float("inf")
+        max_y = float("-inf")
+        for mesh in gltf.get("meshes", []):
+            for prim in mesh.get("primitives", []):
+                attrs = prim.get("attributes", {})
+                if "POSITION" in attrs:
+                    acc = accessors[attrs["POSITION"]]
+                    verts += int(acc.get("count", 0))
+                    if "min" in acc and "max" in acc and len(acc["min"]) >= 2:
+                        min_y = min(min_y, float(acc["min"][1]))
+                        max_y = max(max_y, float(acc["max"][1]))
+                if "indices" in prim:
+                    tris += int(accessors[prim["indices"]].get("count", 0)) // 3
+                elif "POSITION" in attrs:
+                    tris += int(accessors[attrs["POSITION"]].get("count", 0)) // 3
+        out["triangles"] = tris
+        out["vertices"] = verts
+        out["materials"] = len(gltf.get("materials", []))
+        out["textures"] = len(gltf.get("textures", []))
+        out["bones"] = sum(len(s.get("joints", [])) for s in gltf.get("skins", []))
+        out["animations"] = [a.get("name", f"clip_{i}") for i, a in enumerate(gltf.get("animations", []))]
+        if min_y != float("inf"):
+            out["height_m"] = round(max_y - min_y, 2)
+    except Exception:
+        pass
+    return out
+
+
+def _resolve_model_entry(model_id: str) -> Optional[Tuple[Path, Dict[str, Optional[Path]], bool]]:
+    if not SAFE_ID_RE.match(model_id or ""):
+        return None
+    d = (STORAGE_DIR / model_id).resolve()
+    try:
+        d.relative_to(STORAGE_DIR.resolve())
+    except ValueError:
+        return None
+    if not d.is_dir():
+        return None
+    files: Dict[str, Optional[Path]] = {
+        "baked": d / "model.glb",
+        "raw": d / "raw_triposg.glb",
+        "rigged": d / "rigged.glb",
+        "animated": d / "animated.glb",
+        "front": d / "front.png",
+        "back": d / "back.png",
+        "atlas": d / "atlas.png",
+    }
+    return d, files, False
+
+
+def _build_model_summary(model_id: str) -> Optional[Dict[str, Any]]:
+    resolved = _resolve_model_entry(model_id)
+    if not resolved:
+        return None
+    folder, files, builtin = resolved
+    has_baked = bool(files["baked"] and files["baked"].is_file())
+    has_raw = bool(files["raw"] and files["raw"].is_file())
+    has_rigged = bool(files["rigged"] and files["rigged"].is_file())
+    has_animated = bool(files["animated"] and files["animated"].is_file())
+    has_front = bool(files["front"] and files["front"].is_file())
+    has_back = bool(files["back"] and files["back"].is_file())
+    has_atlas = bool(files["atlas"] and files["atlas"].is_file())
+
+    meta: Dict[str, Any] = {}
+    meta_path = folder / "meta.json"
+    if meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            meta = {}
+
+    primary_glb = files["baked"] if has_baked else (files["raw"] if has_raw else None)
+    stats = _inspect_glb_quick(primary_glb) if primary_glb else _inspect_glb_quick(folder / "__none__")
+    raw_stats = _inspect_glb_quick(files["raw"]) if has_raw else None
+    rigged_stats = _inspect_glb_quick(files["rigged"]) if has_rigged else None
+    animated_stats = _inspect_glb_quick(files["animated"]) if has_animated else None
+
+    ts = int(max((p.stat().st_mtime for p in files.values() if p and p.is_file()), default=time.time()))
+    urls = {
+        k: (f"/api/files/{model_id}/{k}?v={ts}" if (files[k] and files[k].is_file()) else None)
+        for k in ALLOWED_KEYS
+    }
+
+    return {
+        "id": model_id,
+        "name": meta.get("name") or model_id,
+        "builtin": builtin,
+        "mode": meta.get("mode", "creature"),
+        "created_at": meta.get("created_at", ""),
+        "mtime": ts,
+        "has_baked": has_baked,
+        "has_raw": has_raw,
+        "has_rigged": has_rigged,
+        "has_animated": has_animated,
+        "has_front": has_front,
+        "has_back": has_back,
+        "has_atlas": has_atlas,
+        "stats": stats,
+        "raw_stats": raw_stats,
+        "rigged_stats": rigged_stats,
+        "animated_stats": animated_stats,
+        "rig": meta.get("rig"),
+        "animations": meta.get("animations"),
+        "params": meta.get("params") or {},
+        "urls": urls,
+    }
+
+
+def _list_models() -> List[Dict[str, Any]]:
+    items: List[Dict[str, Any]] = []
+    if STORAGE_DIR.is_dir():
+        dirs = [p for p in STORAGE_DIR.iterdir() if p.is_dir() and SAFE_ID_RE.match(p.name)]
+        dirs.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        for d in dirs:
+            s = _build_model_summary(d.name)
+            if s and (s["has_baked"] or s["has_raw"]):
+                items.append(s)
+    return items
+
+
+def _get_doctor(force: bool = False) -> Dict[str, Any]:
+    global DOCTOR_CACHE
+    with DOCTOR_LOCK:
+        if DOCTOR_CACHE is not None and not force:
+            return DOCTOR_CACHE
+    try:
+        proc = subprocess.run(
+            [str(VENV_PY), str(WORKER_PY), "--mode", "doctor", "--device", REQ_DEVICE],
+            cwd=str(HERE),
+            env=_worker_env(),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=180,
+        )
+        data = json.loads(proc.stdout) if proc.stdout.strip() else {"ready": False, "error": proc.stderr.strip()}
+        data["ready"] = (proc.returncode == 0)
+    except Exception as e:
+        data = {"ready": False, "error": str(e)}
+    with DOCTOR_LOCK:
+        DOCTOR_CACHE = data
+    return data
+
+
+def _save_meta(folder: Path, name: str, mode: str, params: Dict[str, Any]) -> None:
+    meta_path = folder / "meta.json"
+    meta: Dict[str, Any] = {}
+    if meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            meta = {}
+    meta.update({
+        "name": name,
+        "mode": mode,
+        "created_at": meta.get("created_at") or dt.datetime.now().isoformat(timespec="seconds"),
+        "params": params,
+    })
+    meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _update_meta_field(folder: Path, key: str, value: Any) -> None:
+    meta_path = folder / "meta.json"
+    meta: Dict[str, Any] = {}
+    if meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            meta = {}
+    meta[key] = value
+    meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _is_job_running() -> bool:
+    with JOB_LOCK:
+        return JOB_STATE["status"] == "running"
+
+
+def _run_generate_job(model_id: str, folder: Path, cfg: Dict[str, Any]) -> None:
+    try:
+        front_png = folder / "front.png"
+        back_png = folder / "back.png"
+        raw_glb = folder / "raw_triposg.glb"
+        baked_glb = folder / "model.glb"
+        atlas_png = folder / "atlas.png"
+
+        mode = str(cfg.get("mode", "creature"))
+        bg_remove = str(cfg.get("bg_remove", "auto"))
+
+        _set_job(stage="Preparing input image...", progress=5)
+        gen_input = front_png
+        if bg_remove == "auto":
+            try:
+                gen_input = _maybe_make_white_cutout(front_png, folder / "front_rgba.png")
+                if gen_input != front_png:
+                    _append_log("[STUDIO] Clean white background detected — extracted RGBA cutout (skipping rembg).")
+            except Exception as e:
+                _append_log(f"[STUDIO] Auto white-cutout skipped ({e}); falling back to rembg.")
+                gen_input = front_png
+
+        if WARM_WORKER.loaded:
+            _set_job(stage="Using warm TripoSG pipeline...", progress=22)
+        else:
+            _set_job(stage="Starting TripoSG worker (first run only)...", progress=8)
+
+        pipeline_ready = WARM_WORKER.loaded
+
+        def on_gen_line(ln: str) -> None:
+            nonlocal pipeline_ready
+            if "Importing pipeline" in ln:
+                _set_job(stage="Importing PyTorch/Diffusers (first run only)...", progress=8)
+            elif "Loading weights" in ln:
+                _set_job(stage="Loading TripoSG weights...", progress=12)
+            elif "Loading pipeline components" in ln:
+                m_load = re.search(r"(\d+)/(\d+)\s+\[", ln)
+                if m_load:
+                    done, tot = int(m_load.group(1)), max(1, int(m_load.group(2)))
+                    _set_job(stage=f"Loading weights {done}/{tot}...", progress=12 + int(8 * min(1.0, done / tot)))
+            elif "Moving pipeline to" in ln:
+                _set_job(stage="Uploading weights to GPU...", progress=21)
+            elif "Loaded pipeline" in ln or "Using warm pipeline" in ln:
+                pipeline_ready = True
+                _set_job(stage="Generating 3D shape...", progress=24)
+            elif "step 1 query" in ln:
+                _set_job(stage="Extracting SDF octree mesh...", progress=68)
+            elif "final grids shape" in ln:
+                _set_job(stage="Running Marching Cubes...", progress=76)
+            elif pipeline_ready and "Loading pipeline components" not in ln:
+                m = re.search(r"(\d+)/(\d+)\s+\[", ln)
+                if m:
+                    done, tot = int(m.group(1)), max(1, int(m.group(2)))
+                    _set_job(stage=f"Denoising {done}/{tot} steps...", progress=24 + int(42 * min(1.0, done / tot)))
+
+        WARM_WORKER.generate(
+            {
+                "image": str(gen_input),
+                "out": str(raw_glb),
+                "steps": int(cfg.get("steps", 35)),
+                "guidance_scale": 7.0,
+                "seed": int(cfg.get("seed", 42)),
+                "octree_depth": int(cfg.get("octree_depth", 8)),
+                "decoder": "hierarchical",
+                "bg_remove": bg_remove,
+            },
+            on_line=on_gen_line,
+        )
+        if CANCEL_EVENT.is_set():
+            raise _JobCanceledError("Job canceled.")
+        if not raw_glb.is_file():
+            raise RuntimeError("TripoSG did not produce raw_triposg.glb.")
+
+        if mode == "raw" and cfg.get("optimize"):
+            _set_job(stage="Optimizing raw GLB via gltfpack...", progress=86)
+            tmp_opt = folder / "raw_triposg_opt.glb"
+            optimize_glb(raw_glb, tmp_opt, on_line=_append_log)
+            if tmp_opt.is_file():
+                tmp_opt.replace(raw_glb)
+
+        if mode != "raw":
+            _set_job(stage="Decimating & baking texture atlas (Blender)...", progress=82)
+            project_bake(
+                input_glb=raw_glb,
+                front_path=front_png,
+                output_glb=baked_glb,
+                back_path=back_png if back_png.is_file() else None,
+                out_atlas=atlas_png,
+                target_faces=int(cfg.get("target_faces", 8000)),
+                target_height=float(cfg.get("target_height", 1.75)),
+                tex_size=int(cfg.get("tex_size", 512)),
+                uv_mode=str(cfg.get("uv_mode", "front_back")),
+                pivot=str(cfg.get("pivot", "bottom")),
+                front_axis=str(cfg.get("front_axis", "-y")),
+                ps1=bool(cfg.get("ps1", False)),
+                optimize=bool(cfg.get("optimize", False)),
+                on_line=_append_log,
+                on_proc=_set_active_proc,
+            )
+            if CANCEL_EVENT.is_set():
+                raise _JobCanceledError("Job canceled.")
+
+        _set_job(status="done", stage="Complete!", progress=100, finished_at=time.time(), model_id=model_id, error=None)
+    except _JobCanceledError as e:
+        _append_log(f"[STUDIO] {e}")
+        _set_job(status="canceled", stage="Canceled", finished_at=time.time(), error=None)
+    except Exception as e:
+        if CANCEL_EVENT.is_set():
+            _set_job(status="canceled", stage="Canceled", finished_at=time.time(), error=None)
+            return
+        _append_log(f"[ERROR] {e}")
+        _set_job(status="error", stage="Failed", finished_at=time.time(), error=str(e))
+
+
+def _run_rebake_job(model_id: str, folder: Path, cfg: Dict[str, Any]) -> None:
+    try:
+        front_png = folder / "front.png"
+        back_png = folder / "back.png"
+        raw_glb = folder / "raw_triposg.glb"
+        baked_glb = folder / "model.glb"
+        atlas_png = folder / "atlas.png"
+
+        if not raw_glb.is_file() or not front_png.is_file():
+            raise RuntimeError("Missing raw_triposg.glb or front.png for re-bake.")
+
+        _set_job(stage="Re-baking atlas & decimation (Blender)...", progress=25)
+        project_bake(
+            input_glb=raw_glb,
+            front_path=front_png,
+            output_glb=baked_glb,
+            back_path=back_png if back_png.is_file() else None,
+            out_atlas=atlas_png,
+            target_faces=int(cfg.get("target_faces", 8000)),
+            target_height=float(cfg.get("target_height", 1.75)),
+            tex_size=int(cfg.get("tex_size", 512)),
+            uv_mode=str(cfg.get("uv_mode", "front_back")),
+            pivot=str(cfg.get("pivot", "bottom")),
+            front_axis=str(cfg.get("front_axis", "-y")),
+            ps1=bool(cfg.get("ps1", False)),
+            optimize=bool(cfg.get("optimize", False)),
+            on_line=_append_log,
+            on_proc=_set_active_proc,
+        )
+        if CANCEL_EVENT.is_set():
+            raise _JobCanceledError("Re-bake canceled.")
+        _set_job(status="done", stage="Re-bake complete!", progress=100, finished_at=time.time(), model_id=model_id, error=None)
+    except _JobCanceledError as e:
+        _append_log(f"[STUDIO] {e}")
+        _set_job(status="canceled", stage="Canceled", finished_at=time.time(), error=None)
+    except Exception as e:
+        if CANCEL_EVENT.is_set():
+            _set_job(status="canceled", stage="Canceled", finished_at=time.time(), error=None)
+            return
+        _append_log(f"[ERROR] {e}")
+        _set_job(status="error", stage="Failed", finished_at=time.time(), error=str(e))
+
+
+def _run_rig_job(model_id: str, folder: Path, cfg: Dict[str, Any]) -> None:
+    try:
+        baked_glb = folder / "model.glb"
+        raw_glb = folder / "raw_triposg.glb"
+        src_glb = baked_glb if baked_glb.is_file() else raw_glb
+        if not src_glb.is_file():
+            raise RuntimeError("No model.glb or raw_triposg.glb found to rig.")
+
+        preset = str(cfg.get("preset") or "biped")
+        rig_mode = str(cfg.get("rig_mode") or "blender_auto")
+        _set_job(stage=f"Rigging ({preset} via {rig_mode})...", progress=28)
+
+        def on_rig_line(ln: str) -> None:
+            _append_log(ln)
+            if "Mesh ready:" in ln:
+                _set_job(stage="Fitting skeleton landmarks...", progress=48)
+            elif "Created " in ln and " bones" in ln:
+                _set_job(stage="Computing skinning weights...", progress=68)
+            elif "RIG_RESULT_JSON=" in ln:
+                _set_job(stage="Finalizing rigged.glb...", progress=92)
+
+        info = rig_mesh(
+            input_glb=src_glb,
+            output_glb=folder / "rigged.glb",
+            preset=preset,
+            rig_mode=rig_mode,
+            normalize=bool(cfg.get("normalize", True)),
+            front_axis=str(cfg.get("front_axis") or "-y"),
+            hip_offset=float(cfg.get("hip_offset", 0.0)),
+            shoulder_scale=float(cfg.get("shoulder_scale", 1.0)),
+            tail_pitch=float(cfg.get("tail_pitch", 0.0)),
+            on_line=on_rig_line,
+            on_proc=_set_active_proc,
+        )
+        if CANCEL_EVENT.is_set():
+            raise _JobCanceledError("Rigging canceled.")
+        if info.get("rigged"):
+            _update_meta_field(folder, "rig", info)
+            _set_job(status="done", stage=f"Auto-rig complete ({info.get('bones', 0)} bones)!", progress=100, finished_at=time.time(), model_id=model_id, error=None)
+        else:
+            _set_job(status="done", stage="Rigging skipped (static/none)", progress=100, finished_at=time.time(), model_id=model_id, error=None)
+    except _JobCanceledError as e:
+        _append_log(f"[STUDIO] {e}")
+        _set_job(status="canceled", stage="Canceled", finished_at=time.time(), error=None)
+    except Exception as e:
+        if CANCEL_EVENT.is_set():
+            _set_job(status="canceled", stage="Canceled", finished_at=time.time(), error=None)
+            return
+        _append_log(f"[ERROR] {e}")
+        _set_job(status="error", stage="Failed", finished_at=time.time(), error=str(e))
+
+
+def _run_animate_job(model_id: str, folder: Path, cfg: Dict[str, Any]) -> None:
+    ext_tmp: Optional[Path] = Path(cfg["external_anim_path"]) if cfg.get("external_anim_path") else None
+    try:
+        rigged_glb = folder / "rigged.glb"
+        if not rigged_glb.is_file():
+            raise RuntimeError("Missing rigged.glb — run Auto-Rig first.")
+        _set_job(stage="Baking animations (Blender)...", progress=24)
+
+        def on_anim_line(ln: str) -> None:
+            _append_log(ln)
+            if "Baked procedural clip" in ln or "Retargeted external clip" in ln:
+                _set_job(stage=ln.strip().replace("[ANIM] ", ""), progress=68)
+            elif "ANIM_RESULT_JSON=" in ln:
+                _set_job(stage="Finalizing animated.glb...", progress=92)
+
+        info = animate_mesh(
+            input_glb=rigged_glb,
+            output_glb=folder / "animated.glb",
+            clips=list(cfg.get("clips") or []),
+            external_anim_glb=str(ext_tmp) if ext_tmp else None,
+            in_place=bool(cfg.get("in_place", True)),
+            on_line=on_anim_line,
+            on_proc=_set_active_proc,
+        )
+        if CANCEL_EVENT.is_set():
+            raise _JobCanceledError("Animation bake canceled.")
+        _update_meta_field(folder, "animations", info)
+        cnt = len(info.get("clips") or [])
+        _set_job(
+            status="done",
+            stage=f"Baked {cnt} animation clip{'' if cnt == 1 else 's'}!",
+            progress=100,
+            finished_at=time.time(),
+            model_id=model_id,
+            error=None,
+        )
+    except _JobCanceledError as e:
+        _append_log(f"[STUDIO] {e}")
+        _set_job(status="canceled", stage="Canceled", finished_at=time.time(), error=None)
+    except Exception as e:
+        if CANCEL_EVENT.is_set():
+            _set_job(status="canceled", stage="Canceled", finished_at=time.time(), error=None)
+            return
+        _append_log(f"[ERROR] {e}")
+        _set_job(status="error", stage="Failed", finished_at=time.time(), error=str(e))
+    finally:
+        if ext_tmp and ext_tmp.is_file():
+            try:
+                ext_tmp.unlink()
+            except Exception:
+                pass
+
+
+def _open_folder_cross_os(folder: Path) -> None:
+    if sys.platform.startswith("win"):
+        os.startfile(str(folder))  # type: ignore[attr-defined]
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", str(folder)])
+    else:
+        subprocess.Popen(["xdg-open", str(folder)])
+
+
+class StudioHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format: str, *args: Any) -> None:
+        if self.path.startswith("/api/job"):
+            return
+        sys.stderr.write(f"[HTTP] {self.address_string()} - {format % args}\n")
+
+    def _send_json(self, payload: Any, code: int = 200) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_file(self, path: Path, cache_control: str = "no-store", download_name: Optional[str] = None) -> None:
+        if not path.is_file():
+            self._send_json({"error": "File not found"}, 404)
+            return
+        ctype, _ = mimetypes.guess_type(str(path))
+        sfx = path.suffix.lower()
+        if sfx in (".js", ".mjs"):
+            ctype = "application/javascript; charset=utf-8"
+        elif sfx == ".css":
+            ctype = "text/css; charset=utf-8"
+        elif sfx == ".html":
+            ctype = "text/html; charset=utf-8"
+        elif sfx == ".glb":
+            ctype = "model/gltf-binary"
+        elif not ctype:
+            ctype = "application/octet-stream"
+        data = path.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", cache_control)
+        if download_name:
+            self.send_header("Content-Disposition", f'attachment; filename="{download_name}"')
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _read_json_body(self) -> Dict[str, Any]:
+        clen = int(self.headers.get("Content-Length") or 0)
+        if clen <= 0:
+            return {}
+        if clen > 90 * 1024 * 1024:
+            raise ValueError("Payload too large (> 90 MB).")
+        return json.loads(self.rfile.read(clen).decode("utf-8"))
+
+    def do_GET(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+
+        if path in ("/", "/index.html"):
+            self._send_file(STATIC_DIR / "index.html")
+            return
+
+        if path.startswith("/static/") or path.startswith("/vendor/"):
+            rel = path[len("/static/"):] if path.startswith("/static/") else path.lstrip("/")
+            target = (STATIC_DIR / rel).resolve()
+            try:
+                target.relative_to(STATIC_DIR.resolve())
+            except ValueError:
+                self._send_json({"error": "Forbidden"}, 403)
+                return
+            cc = "public, max-age=3600" if path.startswith("/vendor/") else "no-store"
+            self._send_file(target, cache_control=cc)
+            return
+
+        if path == "/api/doctor":
+            doc = dict(_get_doctor(force=qs.get("refresh", ["0"])[0] == "1"))
+            doc["worker_warm"] = WARM_WORKER.loaded
+            self._send_json(doc)
+            return
+
+        if path == "/api/models":
+            self._send_json({"models": _list_models()})
+            return
+
+        if path == "/api/job":
+            with JOB_LOCK:
+                snap = dict(JOB_STATE)
+                snap["logs"] = list(JOB_STATE["logs"][-120:])
+            snap["worker_warm"] = WARM_WORKER.loaded
+            if snap["started_at"]:
+                snap["elapsed_s"] = round(max(0.0, (snap["finished_at"] or time.time()) - snap["started_at"]), 1)
+            else:
+                snap["elapsed_s"] = 0.0
+            self._send_json(snap)
+            return
+
+        m = re.match(r"^/api/files/([a-zA-Z0-9_-]+)/([a-z]+)$", path)
+        if m:
+            model_id, key = m.group(1), m.group(2)
+            if key not in ALLOWED_KEYS:
+                self._send_json({"error": "Invalid file key"}, 400)
+                return
+            resolved = _resolve_model_entry(model_id)
+            if not resolved:
+                self._send_json({"error": "Model not found"}, 404)
+                return
+            _folder, files, _builtin = resolved
+            fp = files.get(key)
+            if not fp or not fp.is_file():
+                self._send_json({"error": f"Asset '{key}' not found"}, 404)
+                return
+            dl_name = f"{model_id}_{key}{fp.suffix}" if qs.get("download", ["0"])[0] == "1" else None
+            self._send_file(fp, cache_control="no-store", download_name=dl_name)
+            return
+
+        self._send_json({"error": "Not found"}, 404)
+
+    def do_POST(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+
+        try:
+            body = self._read_json_body()
+        except Exception as e:
+            self._send_json({"error": f"Invalid JSON body: {e}"}, 400)
+            return
+
+        if path == "/api/generate":
+            if _is_job_running():
+                self._send_json({"error": "Another job is already running."}, 409)
+                return
+            if not body.get("front_data_url"):
+                self._send_json({"error": "Front image is required."}, 400)
+                return
+            raw_name = str(body.get("name") or "model").strip() or "model"
+            model_id = f"{_slugify(raw_name)}_{dt.datetime.now().strftime('%Y%m%d_%H%M%S')}"
+            folder = STORAGE_DIR / model_id
+            folder.mkdir(parents=True, exist_ok=True)
+            try:
+                _decode_data_url_to_png(body["front_data_url"], folder / "front.png")
+                if body.get("back_data_url"):
+                    _decode_data_url_to_png(body["back_data_url"], folder / "back.png")
+            except Exception as e:
+                shutil.rmtree(folder, ignore_errors=True)
+                self._send_json({"error": f"Failed to decode image: {e}"}, 400)
+                return
+
+            mode = str(body.get("mode") or "creature")
+            if mode not in ("creature", "prop", "ps1", "raw"):
+                mode = "creature"
+            front_axis = str(body.get("front_axis") or "-y")
+            if front_axis not in ("-y", "+y", "-x", "+x"):
+                front_axis = "-y"
+            uv_mode = str(body.get("uv_mode") or ("box" if mode == "prop" else "front_back"))
+            if uv_mode not in ("front_back", "box"):
+                uv_mode = "front_back"
+            pivot = str(body.get("pivot") or "bottom")
+            if pivot not in ("bottom", "center", "handle"):
+                pivot = "bottom"
+            def_faces = 6000 if mode == "prop" else (1800 if mode == "ps1" else 8000)
+            def_tex = 256 if mode == "ps1" else 512
+            def_h = 1.0 if mode == "prop" else 1.75
+            params = {
+                "steps": max(5, min(100, int(body.get("steps", 35)))),
+                "octree_depth": int(body.get("octree_depth", 8)) if int(body.get("octree_depth", 8)) in (7, 8, 9) else 8,
+                "seed": int(body.get("seed", 42)),
+                "target_faces": max(0, min(100000, int(body.get("target_faces", def_faces)))),
+                "target_height": max(0.1, min(20.0, float(body.get("target_height", def_h)))),
+                "tex_size": int(body.get("tex_size", def_tex)) if int(body.get("tex_size", def_tex)) in (128, 256, 512, 1024) else def_tex,
+                "ps1": bool(body.get("ps1", mode == "ps1")),
+                "uv_mode": uv_mode,
+                "pivot": pivot,
+                "bg_remove": str(body.get("bg_remove", "auto")) if str(body.get("bg_remove", "auto")) in ("auto", "rembg", "none") else "auto",
+                "front_axis": front_axis,
+                "optimize": bool(body.get("optimize", False)),
+            }
+            _save_meta(folder, raw_name, mode, params)
+            with JOB_LOCK:
+                if JOB_STATE["status"] == "running":
+                    self._send_json({"error": "Another job is already running."}, 409)
+                    return
+                CANCEL_EVENT.clear()
+                JOB_STATE.update({
+                    "status": "running", "kind": "generate", "stage": "Queued...",
+                    "progress": 2, "model_id": model_id, "started_at": time.time(),
+                    "finished_at": None, "error": None,
+                    "logs": [f"[STUDIO] Starting generation: {raw_name} ({model_id})"],
+                })
+            threading.Thread(target=_run_generate_job, args=(model_id, folder, {**params, "mode": mode}), daemon=True).start()
+            self._send_json({"model_id": model_id, "status": "running"}, 202)
+            return
+
+        if path == "/api/rebake":
+            if _is_job_running():
+                self._send_json({"error": "Another job is already running."}, 409)
+                return
+            src_id = str(body.get("model_id") or "")
+            resolved = _resolve_model_entry(src_id)
+            if not resolved:
+                self._send_json({"error": "Model not found."}, 404)
+                return
+            folder, files, _builtin = resolved
+            if not (files["raw"] and files["raw"].is_file()):
+                self._send_json({"error": "Model has no raw_triposg.glb to re-bake."}, 400)
+                return
+            try:
+                if body.get("front_data_url"):
+                    _decode_data_url_to_png(body["front_data_url"], folder / "front.png")
+                if body.get("clear_back") and (folder / "back.png").is_file():
+                    (folder / "back.png").unlink()
+                elif body.get("back_data_url"):
+                    _decode_data_url_to_png(body["back_data_url"], folder / "back.png")
+            except Exception as e:
+                self._send_json({"error": f"Failed to decode image: {e}"}, 400)
+                return
+
+            mode = str(body.get("mode") or "creature")
+            if mode not in ("creature", "prop", "ps1"):
+                mode = "creature"
+            front_axis = str(body.get("front_axis") or "-y")
+            if front_axis not in ("-y", "+y", "-x", "+x"):
+                front_axis = "-y"
+            uv_mode = str(body.get("uv_mode") or ("box" if mode == "prop" else "front_back"))
+            if uv_mode not in ("front_back", "box"):
+                uv_mode = "front_back"
+            pivot = str(body.get("pivot") or "bottom")
+            if pivot not in ("bottom", "center", "handle"):
+                pivot = "bottom"
+            params = {
+                "steps": int(body.get("steps", 35)),
+                "octree_depth": int(body.get("octree_depth", 8)),
+                "seed": int(body.get("seed", 42)),
+                "target_faces": max(0, min(100000, int(body.get("target_faces", 6000 if mode == "prop" else 8000)))),
+                "target_height": max(0.1, min(20.0, float(body.get("target_height", 1.0 if mode == "prop" else 1.75)))),
+                "tex_size": int(body.get("tex_size", 512)) if int(body.get("tex_size", 512)) in (128, 256, 512, 1024) else 512,
+                "ps1": bool(body.get("ps1", mode == "ps1")),
+                "uv_mode": uv_mode,
+                "pivot": pivot,
+                "bg_remove": str(body.get("bg_remove", "auto")),
+                "front_axis": front_axis,
+                "optimize": bool(body.get("optimize", False)),
+            }
+            model_name = src_id
+            meta_path = folder / "meta.json"
+            if meta_path.is_file():
+                try:
+                    model_name = json.loads(meta_path.read_text(encoding="utf-8")).get("name") or src_id
+                except Exception:
+                    pass
+            _save_meta(folder, model_name, mode, params)
+            with JOB_LOCK:
+                if JOB_STATE["status"] == "running":
+                    self._send_json({"error": "Another job is already running."}, 409)
+                    return
+                CANCEL_EVENT.clear()
+                JOB_STATE.update({
+                    "status": "running", "kind": "rebake", "stage": "Queued re-bake...",
+                    "progress": 10, "model_id": src_id, "started_at": time.time(),
+                    "finished_at": None, "error": None,
+                    "logs": [f"[STUDIO] Starting re-bake: {src_id}"],
+                })
+            threading.Thread(target=_run_rebake_job, args=(src_id, folder, params), daemon=True).start()
+            self._send_json({"model_id": src_id, "status": "running"}, 202)
+            return
+
+        if path == "/api/rig":
+            if _is_job_running():
+                self._send_json({"error": "Another job is already running."}, 409)
+                return
+            src_id = str(body.get("model_id") or "")
+            resolved = _resolve_model_entry(src_id)
+            if not resolved:
+                self._send_json({"error": "Model not found."}, 404)
+                return
+            folder, files, _builtin = resolved
+            if not ((files["baked"] and files["baked"].is_file()) or (files["raw"] and files["raw"].is_file())):
+                self._send_json({"error": "Model has no GLB mesh to rig."}, 400)
+                return
+            preset = str(body.get("preset") or "biped").lower()
+            if preset not in RIG_PRESETS:
+                preset = "biped"
+            rig_mode = str(body.get("rig_mode") or "blender_auto").lower()
+            if rig_mode not in RIG_MODES:
+                rig_mode = "blender_auto"
+            front_axis = str(body.get("front_axis") or "-y")
+            if front_axis not in ("-y", "+y", "-x", "+x"):
+                front_axis = "-y"
+            rig_cfg = {
+                "preset": preset,
+                "rig_mode": rig_mode,
+                "normalize": bool(body.get("normalize", True)),
+                "front_axis": front_axis,
+                "hip_offset": max(-0.15, min(0.15, float(body.get("hip_offset", 0.0)))),
+                "shoulder_scale": max(0.70, min(1.35, float(body.get("shoulder_scale", 1.0)))),
+                "tail_pitch": max(-0.45, min(0.45, float(body.get("tail_pitch", 0.0)))),
+            }
+            with JOB_LOCK:
+                if JOB_STATE["status"] == "running":
+                    self._send_json({"error": "Another job is already running."}, 409)
+                    return
+                CANCEL_EVENT.clear()
+                JOB_STATE.update({
+                    "status": "running", "kind": "rig", "stage": "Queued auto-rig...",
+                    "progress": 10, "model_id": src_id, "started_at": time.time(),
+                    "finished_at": None, "error": None,
+                    "logs": [f"[STUDIO] Starting auto-rig: {src_id} (preset={preset}, mode={rig_mode})"],
+                })
+            threading.Thread(target=_run_rig_job, args=(src_id, folder, rig_cfg), daemon=True).start()
+            self._send_json({"model_id": src_id, "status": "running"}, 202)
+            return
+
+        if path == "/api/animate":
+            if _is_job_running():
+                self._send_json({"error": "Another job is already running."}, 409)
+                return
+            src_id = str(body.get("model_id") or "")
+            resolved = _resolve_model_entry(src_id)
+            if not resolved:
+                self._send_json({"error": "Model not found."}, 404)
+                return
+            folder, files, _builtin = resolved
+            if not (files["rigged"] and files["rigged"].is_file()):
+                self._send_json({"error": "Model has no rigged.glb yet — click Auto-Rig Model first."}, 400)
+                return
+            raw_clips = body.get("clips")
+            clips = [str(c) for c in raw_clips if str(c) in ANIM_VALID_CLIPS] if isinstance(raw_clips, list) else list(ANIM_DEFAULT_CLIPS)
+
+            ext_tmp_path: Optional[Path] = None
+            if body.get("external_data_url"):
+                try:
+                    fname = str(body.get("external_filename") or "clip.glb").lower()
+                    ext = ".fbx" if fname.endswith(".fbx") else (".gltf" if fname.endswith(".gltf") else ".glb")
+                    payload_b64 = body["external_data_url"].split(",", 1)[1] if "," in body["external_data_url"] else body["external_data_url"]
+                    ext_tmp_path = folder / f"_tmp_ext_anim_{int(time.time())}{ext}"
+                    ext_tmp_path.write_bytes(base64.b64decode(payload_b64))
+                except Exception as e:
+                    if ext_tmp_path and ext_tmp_path.is_file():
+                        ext_tmp_path.unlink(missing_ok=True)
+                    self._send_json({"error": f"Failed to decode external clip: {e}"}, 400)
+                    return
+
+            if not clips and not ext_tmp_path:
+                self._send_json({"error": "Select at least one clip or attach a .glb/.fbx file."}, 400)
+                return
+            with JOB_LOCK:
+                if JOB_STATE["status"] == "running":
+                    if ext_tmp_path and ext_tmp_path.is_file():
+                        ext_tmp_path.unlink(missing_ok=True)
+                    self._send_json({"error": "Another job is already running."}, 409)
+                    return
+                CANCEL_EVENT.clear()
+                JOB_STATE.update({
+                    "status": "running", "kind": "animate", "stage": "Queued animation bake...",
+                    "progress": 10, "model_id": src_id, "started_at": time.time(),
+                    "finished_at": None, "error": None,
+                    "logs": [f"[STUDIO] Starting animation bake: {src_id} (clips={clips or 'external-only'})"],
+                })
+            anim_cfg = {
+                "clips": clips,
+                "in_place": bool(body.get("in_place", True)),
+                "external_anim_path": str(ext_tmp_path) if ext_tmp_path else None,
+            }
+            threading.Thread(target=_run_animate_job, args=(src_id, folder, anim_cfg), daemon=True).start()
+            self._send_json({"model_id": src_id, "status": "running"}, 202)
+            return
+
+        if path == "/api/worker/unload":
+            if _is_job_running():
+                self._send_json({"error": "Cancel or wait for the active job before unloading GPU."}, 409)
+                return
+            WARM_WORKER.unload()
+            self._send_json({"ok": True, "worker_warm": False})
+            return
+
+        if path == "/api/cancel":
+            if not _is_job_running():
+                self._send_json({"ok": True, "status": "idle"})
+                return
+            WARM_WORKER.cancel_active()
+            self._send_json({"ok": True, "status": "canceling"})
+            return
+
+        if path == "/api/shutdown":
+            client_ip = self.client_address[0] if self.client_address else ""
+            if client_ip not in ("127.0.0.1", "::1", "localhost"):
+                self._send_json({"error": "Forbidden"}, 403)
+                return
+            self._send_json({"ok": True})
+            threading.Thread(target=self.server.shutdown, daemon=True).start()
+            return
+
+        if path == "/api/open-folder":
+            resolved = _resolve_model_entry(str(body.get("model_id") or ""))
+            if not resolved:
+                self._send_json({"error": "Model not found."}, 404)
+                return
+            _open_folder_cross_os(resolved[0])
+            self._send_json({"ok": True, "path": str(resolved[0])})
+            return
+
+        if path == "/api/delete":
+            if _is_job_running():
+                self._send_json({"error": "Wait for the active job to finish before deleting."}, 409)
+                return
+            model_id = str(body.get("model_id") or "")
+            if not SAFE_ID_RE.match(model_id):
+                self._send_json({"error": "Invalid model ID."}, 400)
+                return
+            target = (STORAGE_DIR / model_id).resolve()
+            try:
+                target.relative_to(STORAGE_DIR.resolve())
+            except ValueError:
+                self._send_json({"error": "Forbidden"}, 403)
+                return
+            if not target.is_dir():
+                self._send_json({"error": "Model not found."}, 404)
+                return
+            shutil.rmtree(target)
+            self._send_json({"ok": True, "deleted": model_id})
+            return
+
+        self._send_json({"error": "Not found"}, 404)
+
+
+class StudioHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = False
+
+    def server_bind(self) -> None:
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            try:
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            except OSError:
+                pass
+        super().server_bind()
+
+
+def _port_in_use(host: str, port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.4)
+        return s.connect_ex((host, port)) == 0
+
+
+def _replace_existing_server(host: str, port: int) -> None:
+    if not _port_in_use(host, port):
+        return
+    try:
+        req = urllib.request.Request(
+            f"http://{host}:{port}/api/shutdown",
+            data=b"{}",
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        urllib.request.urlopen(req, timeout=2.0).read()
+        for _ in range(15):
+            if not _port_in_use(host, port):
+                return
+            time.sleep(0.2)
+    except Exception:
+        pass
+    if os.name == "nt":
+        my_pid = os.getpid()
+        ps = (
+            f"Get-CimInstance Win32_Process | "
+            f"Where-Object {{ $_.ProcessId -ne {my_pid} -and $_.Name -match '^python' -and $_.CommandLine -match 'server\\.py' }} | "
+            f"ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}"
+        )
+        subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True)
+    else:
+        subprocess.run(["pkill", "-f", f"python.*{HERE / 'server.py'}"], capture_output=True)
+    for _ in range(15):
+        if not _port_in_use(host, port):
+            return
+        time.sleep(0.2)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="TripoSG Studio local web server")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--no-browser", action="store_true")
+    parser.add_argument("--replace", action="store_true", help="Gracefully stop any existing server on this port first")
+    args = parser.parse_args()
+
+    if args.replace:
+        _replace_existing_server(args.host, args.port)
+
+    STORAGE_DIR.mkdir(parents=True, exist_ok=True)
+    server = StudioHTTPServer((args.host, args.port), StudioHandler)
+    server.daemon_threads = True
+    url = f"http://{args.host}:{args.port}"
+    print(f"TripoSG Studio running at {url}")
+    print(f"Output directory: {STORAGE_DIR}")
+    if not args.no_browser:
+        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nShutting down TripoSG Studio...")
+    finally:
+        WARM_WORKER.unload()
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

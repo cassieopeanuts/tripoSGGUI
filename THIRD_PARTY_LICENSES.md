@@ -1,0 +1,14 @@
+# Third-Party Licenses & Notices
+
+TripoSG Studio is MIT-licensed and strictly avoids non-commercial runtime weights/code (e.g., `briaai/RMBG-1.4` is **not** included).
+
+| Component | License | Notes |
+|---|---|---|
+| **TripoSG Studio** (`server.py`, `baker.py`, `rigging.py`, `animator.py`, `worker.py`, `static/`) | MIT | Original GUI & pipeline code |
+| **[VAST-AI-Research/TripoSG](https://github.com/VAST-AI-Research/TripoSG)** (`triposg/` & downloaded weights) | MIT | Vendored inference code (`triposg/LICENSE`); non-commercial `briarmbg.py` omitted |
+| **[Three.js](https://threejs.org/)** (`static/vendor/three/`) | MIT | Bundled offline ESM viewport (`OrbitControls`, `GLTFLoader`, `SkeletonHelper`, `AnimationMixer`) |
+| **[rembg](https://github.com/danielgatis/rembg)** | MIT | Optional AI background cutout fallback (clean `#FFFFFF` backgrounds skip `rembg` automatically) |
+| **[Blender](https://www.blender.org/)** | GPLv3 (external subprocess) | User-installed external CLI invoked via `blender --background`; not bundled |
+| **[Mesh2Motion Assets](https://github.com/Mesh2Motion/mesh2motion-assets)** *(optional)* | CC0 / MIT | Recommended external retargetable animation clips (not bundled) |
+| **[Quaternius Universal Animation Library](https://quaternius.com/)** *(optional)* | CC0 | Recommended external humanoid animation clips (not bundled) |
+| **[gltfpack](https://github.com/zeux/meshoptimizer)** *(optional)* | MIT | Optional meshopt GLB compression if available on `PATH` or `GLTFPACK_BIN` |

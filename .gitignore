@@ -1,0 +1,22 @@
+# Virtual environments & caches
+.venv/
+.venv*/
+.hf_cache/
+.u2net_cache/
+.tmp/
+__pycache__/
+*.py[cod]
+
+# Model weights & generated user assets
+weights/
+output/
+*.safetensors
+*.ckpt
+*.onnx
+
+# OS / editor artifacts
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+
+PY="python3"
+if [[ -x ".venv/bin/python" ]]; then
+  PY=".venv/bin/python"
+fi
+
+echo "================================================================"
+echo "  TripoSG Studio - Local Image to 3D (MIT / Offline)"
+echo "================================================================"
+echo "  Starting local server at http://127.0.0.1:8765 ..."
+echo "  Press Ctrl+C to stop the server."
+echo ""
+exec "$PY" server.py --replace "$@"
