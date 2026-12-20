@@ -29,8 +29,11 @@
     </div>
 
     <div class="topbar-actions">
-      <button id="btn-unload-gpu" class="btn btn-ghost hidden" title="Free ~5 GB Arc B580 VRAM">Unload GPU</button>
+      <button id="btn-unload-gpu" class="btn btn-ghost hidden" title="Free GPU VRAM">Unload GPU</button>
+      <button id="btn-stage-mode" class="btn btn-ghost" title="Stage / Assembly Mode: combine multiple models, hands &amp; props with sockets &amp; animations">Stage</button>
+      <button id="btn-batch-modal" class="btn btn-ghost" title="Sequential batch generation queue">Batch</button>
       <button id="btn-view-atlas" class="btn btn-ghost" disabled title="Inspect texture atlas">Atlas PNG</button>
+      <button id="btn-export-pack" class="btn btn-ghost" disabled title="Export LOD0/1/2 + convex collider + textures (.zip)">Export Pack</button>
       <button id="btn-download-glb" class="btn btn-ghost" disabled>Download GLB</button>
       <button id="btn-open-folder" class="btn btn-ghost" disabled>Open Folder</button>
     </div>
@@ -38,6 +41,7 @@
 
   <div class="workspace">
     <aside class="sidebar">
+      <div id="single-sidebar-panels" class="sidebar-group">
       <section class="panel">
         <label class="field-label" for="model-name">Model Name</label>
         <input id="model-name" class="text-input" type="text" placeholder="e.g. Crypt Ghoul" />
@@ -46,7 +50,7 @@
       <section class="panel">
         <div class="panel-head">
           <span>Concept Views</span>
-          <span class="hint">Drag &amp; drop PNG/JPG</span>
+          <span class="hint">4-view optional</span>
         </div>
         <div class="drop-grid">
           <div class="dropzone" id="drop-front" data-slot="front" tabindex="0">
@@ -57,7 +61,7 @@
             <div class="drop-empty" id="empty-front">
               <div class="drop-icon">⬇</div>
               <div class="drop-title">Drop Front</div>
-              <div class="drop-sub">or click to browse</div>
+              <div class="drop-sub">required</div>
             </div>
             <div class="drop-meta hidden" id="meta-front"></div>
           </div>
@@ -70,24 +74,111 @@
             <div class="drop-empty" id="empty-back">
               <div class="drop-icon">⬇</div>
               <div class="drop-title">Drop Back</div>
-              <div class="drop-sub">optional rear view</div>
+              <div class="drop-sub">optional rear</div>
             </div>
             <div class="drop-meta hidden" id="meta-back"></div>
+          </div>
+
+          <div class="dropzone" id="drop-left" data-slot="left" tabindex="0" title="Optional matched left (+X) side profile for props & creatures">
+            <input type="file" id="file-left" accept="image/*" hidden />
+            <div class="drop-tag drop-tag-opt">LEFT</div>
+            <button type="button" class="drop-clear hidden" id="clear-left" title="Clear left side">×</button>
+            <img id="preview-left" class="drop-preview hidden" alt="Left preview" />
+            <div class="drop-empty" id="empty-left">
+              <div class="drop-icon">⬇</div>
+              <div class="drop-title">Drop Left</div>
+              <div class="drop-sub">optional side</div>
+            </div>
+            <div class="drop-meta hidden" id="meta-left"></div>
+          </div>
+
+          <div class="dropzone" id="drop-right" data-slot="right" tabindex="0" title="Optional matched right (-X) side profile (auto-mirrors Left if omitted)">
+            <input type="file" id="file-right" accept="image/*" hidden />
+            <div class="drop-tag drop-tag-opt">RIGHT</div>
+            <button type="button" class="drop-clear hidden" id="clear-right" title="Clear right side">×</button>
+            <img id="preview-right" class="drop-preview hidden" alt="Right preview" />
+            <div class="drop-empty" id="empty-right">
+              <div class="drop-icon">⬇</div>
+              <div class="drop-title">Drop Right</div>
+              <div class="drop-sub">optional side</div>
+            </div>
+            <div class="drop-meta hidden" id="meta-right"></div>
+          </div>
+        </div>
+
+        <div class="normal-bar">
+          <div class="normal-slots">
+            <div class="dropzone dropzone-normal" id="drop-normal" data-slot="normal" tabindex="0" title="Optional front tangent-space normal map (OpenGL RGB, non-color)">
+              <input type="file" id="file-normal" accept="image/*" hidden />
+              <div class="drop-tag drop-tag-normal">NORMAL F</div>
+              <button type="button" class="drop-clear hidden" id="clear-normal" title="Clear front normal map">×</button>
+              <img id="preview-normal" class="drop-preview hidden" alt="Front normal preview" />
+              <div class="drop-empty" id="empty-normal">
+                <div class="drop-title">Normal Front</div>
+                <div class="drop-sub">optional front</div>
+              </div>
+              <div class="drop-meta hidden" id="meta-normal"></div>
+            </div>
+            <div class="dropzone dropzone-normal" id="drop-normal_back" data-slot="normal_back" tabindex="0" title="Optional back tangent-space normal map (OpenGL RGB, non-color)">
+              <input type="file" id="file-normal_back" accept="image/*" hidden />
+              <div class="drop-tag drop-tag-normal">NORMAL B</div>
+              <button type="button" class="drop-clear hidden" id="clear-normal_back" title="Clear back normal map">×</button>
+              <img id="preview-normal_back" class="drop-preview hidden" alt="Back normal preview" />
+              <div class="drop-empty" id="empty-normal_back">
+                <div class="drop-title">Normal Back</div>
+                <div class="drop-sub">optional back</div>
+              </div>
+              <div class="drop-meta hidden" id="meta-normal_back"></div>
+            </div>
+          </div>
+          <div class="normal-controls">
+            <div class="two-col" style="align-items:end;gap:6px;">
+              <div>
+                <label class="field-label" for="normal-mode">Normal Mode</label>
+                <select id="normal-mode" class="select-input">
+                  <option value="project" selected>Project</option>
+                  <option value="uv">UV Tile</option>
+                </select>
+              </div>
+              <div class="lp-row">
+                <label for="normal-strength">Strength <span id="normal-strength-val">1.00×</span></label>
+                <input id="normal-strength" type="range" min="0" max="2" step="0.05" value="1" />
+              </div>
+            </div>
+            <label class="check-row" style="font-size:11px;margin-top:1px;">
+              <input id="opt-auto-pbr" type="checkbox" />
+              <span>Auto PBR <em>(Normal + Roughness)</em></span>
+            </label>
           </div>
         </div>
       </section>
 
       <section class="panel">
         <div class="panel-head"><span>Asset Type</span></div>
-        <div class="preset-row">
+        <div class="preset-grid-6">
           <button type="button" class="preset-btn active" data-preset="creature">Creature</button>
           <button type="button" class="preset-btn" data-preset="prop">Prop</button>
+          <button type="button" class="preset-btn" data-preset="hand">Hand</button>
+          <button type="button" class="preset-btn" data-preset="head">Head</button>
+          <button type="button" class="preset-btn" data-preset="modular">Modular</button>
           <button type="button" class="preset-btn" data-preset="raw">Raw Mesh</button>
         </div>
       </section>
 
       <section class="panel" id="bake-controls">
-        <div class="panel-head"><span>Mesh &amp; Atlas</span></div>
+        <div class="panel-head"><span>Style, Mesh &amp; Atlas</span></div>
+
+        <div>
+          <label class="field-label" for="visual-style">Visual Style</label>
+          <select id="visual-style" class="select-input">
+            <option value="pbr_clean" selected>Modern PBR (Smooth • Linear)</option>
+            <option value="hd_sculpt">High-Detail PBR (16k • 1024px)</option>
+            <option value="stylized">Stylized / Hand-Painted (Matte)</option>
+            <option value="lowpoly_flat">Low-Poly Flat (Faceted • Clean)</option>
+            <option value="ps1_retro">Retro PS1 / N64 (RGB555 • Nearest)</option>
+            <option value="pixel_3d">Crisp Pixel-Art 3D (24-bit • Nearest)</option>
+          </select>
+        </div>
 
         <div class="control-row">
           <div class="control-label">
@@ -108,8 +199,23 @@
             </select>
           </div>
           <div>
-            <label class="field-label" for="target-height">Height (m)</label>
-            <input id="target-height" class="text-input" type="number" min="0.1" max="10" step="0.05" value="1.75" />
+            <label class="field-label" for="target-height" id="lbl-target-height">Height (m)</label>
+            <input id="target-height" class="text-input" type="number" min="0.05" max="20" step="0.05" value="1.75" />
+          </div>
+        </div>
+
+        <div class="two-col" id="scale-row">
+          <div>
+            <label class="field-label" for="scale-mode">Scale By</label>
+            <select id="scale-mode" class="select-input">
+              <option value="height" selected>Vertical Height</option>
+              <option value="longest">Longest Axis</option>
+              <option value="grid">Modular Grid Snap</option>
+            </select>
+          </div>
+          <div id="snap-grid-wrap" class="hidden">
+            <label class="field-label" for="snap-grid">Grid Size (m)</label>
+            <input id="snap-grid" class="text-input" type="number" min="0.25" max="16" step="0.25" value="2.0" />
           </div>
         </div>
 
@@ -118,6 +224,7 @@
             <label class="field-label" for="uv-mode">UV Projection</label>
             <select id="uv-mode" class="select-input">
               <option value="front_back" selected>Front / Back</option>
+              <option value="quad">4-View (F/B/L/R)</option>
               <option value="box">Box / Tri-Planar</option>
             </select>
           </div>
@@ -127,6 +234,7 @@
               <option value="bottom" selected>Floor (Bottom)</option>
               <option value="center">Center (BBox)</option>
               <option value="handle">Grip / Handle</option>
+              <option value="wrist">Wrist / Cuff</option>
             </select>
           </div>
         </div>
@@ -151,10 +259,6 @@
           </div>
         </div>
 
-        <label class="check-row">
-          <input id="opt-ps1" type="checkbox" />
-          <span>Retro / PS1 Look <em>(Flat • RGB555 • Nearest)</em></span>
-        </label>
         <label class="check-row">
           <input id="opt-optimize" type="checkbox" />
           <span>gltfpack Optimize <em>(4–8× smaller)</em></span>
@@ -188,6 +292,10 @@
       <details class="panel collapsible" open>
         <summary>Auto-Rig (Blender 5.2)</summary>
         <div class="collapsible-body">
+          <label class="check-row chain-toggle">
+            <input id="opt-chain-rig" type="checkbox" checked />
+            <span>Run automatically after Generate</span>
+          </label>
           <div class="two-col">
             <div>
               <label class="field-label" for="rig-preset">Skeleton Preset</label>
@@ -199,6 +307,10 @@
                 <option value="avian">Bird / Wyvern (19b)</option>
                 <option value="arachnid">Arachnid 8-Leg (29b)</option>
                 <option value="serpent">Serpent / Tentacle (10b)</option>
+                <option value="hand_right">Hand: Right (19b)</option>
+                <option value="hand_left">Hand: Left (19b)</option>
+                <option value="head_bust">Head / Bust (5b)</option>
+                <option value="prop_sockets">Prop: Grip &amp; Tip Sockets (3b)</option>
                 <option value="prop_hinge">Prop: Hinge / Lid (2b)</option>
                 <option value="prop_root">Prop: Single Root (1b)</option>
                 <option value="prop">Static / None</option>
@@ -217,20 +329,35 @@
             <input id="opt-rig-normalize" type="checkbox" checked />
             <span>Normalize before rigging <em>(ground Y=0 &amp; weld)</em></span>
           </label>
-          <details class="sub-collapsible">
-            <summary>Joint Offsets</summary>
+          <details class="sub-collapsible" id="rig-offsets-details">
+            <summary>
+              <span>Joint Offsets</span>
+              <span class="live-badge">Live 3D Guide</span>
+            </summary>
             <div class="sub-collapsible-body">
               <div class="lp-row">
-                <label for="rig-hip-offset">Hip / Hinge Height <span id="rig-hip-val">0.00</span></label>
+                <label for="rig-hip-offset"><span id="lbl-rig-hip">Hip / Pelvis Height</span> <span id="rig-hip-val">0.00</span></label>
                 <input id="rig-hip-offset" type="range" min="-0.15" max="0.15" step="0.01" value="0" />
               </div>
               <div class="lp-row">
-                <label for="rig-shoulder-scale">Shoulder / Leg Span <span id="rig-shoulder-val">1.00×</span></label>
-                <input id="rig-shoulder-scale" type="range" min="0.70" max="1.35" step="0.05" value="1" />
+                <label for="rig-shoulder-offset">Shoulder / Neck Height <span id="rig-shoulder-off-val">0.00</span></label>
+                <input id="rig-shoulder-offset" type="range" min="-0.15" max="0.15" step="0.01" value="0" />
               </div>
               <div class="lp-row">
-                <label for="rig-tail-pitch">Tail / Abdomen Pitch <span id="rig-tail-val">0.00</span></label>
+                <label for="rig-shoulder-scale"><span id="lbl-rig-shoulder">Shoulder / Arm Width</span> <span id="rig-shoulder-val">1.00×</span></label>
+                <input id="rig-shoulder-scale" type="range" min="0.65" max="1.40" step="0.05" value="1" />
+              </div>
+              <div class="lp-row">
+                <label for="rig-leg-scale">Leg / Hip Span <span id="rig-leg-val">1.00×</span></label>
+                <input id="rig-leg-scale" type="range" min="0.65" max="1.50" step="0.05" value="1" />
+              </div>
+              <div class="lp-row">
+                <label for="rig-tail-pitch"><span id="lbl-rig-tail">Tail / Abdomen Pitch</span> <span id="rig-tail-val">0.00</span></label>
                 <input id="rig-tail-pitch" type="range" min="-0.45" max="0.45" step="0.05" value="0" />
+              </div>
+              <div class="offsets-foot">
+                <span class="hint">Preview updates live in 3D</span>
+                <button type="button" id="btn-reset-rig-offsets" class="mini-btn">Reset</button>
               </div>
             </div>
           </details>
@@ -240,6 +367,10 @@
       <details class="panel collapsible">
         <summary>Auto-Animate (glTF Clips)</summary>
         <div class="collapsible-body">
+          <label class="check-row chain-toggle">
+            <input id="opt-chain-anim" type="checkbox" checked />
+            <span>Run automatically after Rig</span>
+          </label>
           <div class="anim-clip-grid" id="anim-clips-grid">
             <label><input type="checkbox" value="Idle" checked /> Idle</label>
             <label><input type="checkbox" value="Walk" checked /> Walk</label>
@@ -249,10 +380,21 @@
             <label><input type="checkbox" value="Hit" checked /> Hit</label>
             <label><input type="checkbox" value="Death" checked /> Death</label>
             <label><input type="checkbox" value="Fly" /> Fly</label>
-            <label><input type="checkbox" value="Tail_Wag" checked /> Tail Wag</label>
+            <label><input type="checkbox" value="Tail_Wag" /> Tail Wag</label>
             <label><input type="checkbox" value="Slither" /> Slither</label>
             <label><input type="checkbox" value="Open" /> Open</label>
             <label><input type="checkbox" value="Float_Spin" /> Float Spin</label>
+            <label><input type="checkbox" value="Hand_Idle" /> Hand Idle</label>
+            <label><input type="checkbox" value="Grip_Handle" /> Grip Handle</label>
+            <label><input type="checkbox" value="Grip_Trigger" /> Grip Trigger</label>
+            <label><input type="checkbox" value="Fist" /> Fist</label>
+            <label><input type="checkbox" value="Open_Spread" /> Open Spread</label>
+            <label><input type="checkbox" value="Point" /> Point</label>
+            <label><input type="checkbox" value="Pinch" /> Pinch</label>
+            <label><input type="checkbox" value="Talk" /> Talk</label>
+            <label><input type="checkbox" value="Nod" /> Nod</label>
+            <label><input type="checkbox" value="Look_Around" /> Look Around</label>
+            <label><input type="checkbox" value="Open_Wide" /> Open Wide</label>
           </div>
           <div class="ext-anim-row">
             <input type="file" id="file-ext-anim" accept=".glb,.gltf,.fbx" hidden />
@@ -268,10 +410,113 @@
       </details>
 
       <div class="cta-stack">
-        <button id="btn-generate" class="btn btn-primary">Generate 3D Model</button>
-        <button id="btn-rebake" class="btn btn-secondary" disabled>Re-Bake Only (~5s)</button>
-        <button id="btn-rig" class="btn btn-secondary" disabled>Auto-Rig Model (~5s)</button>
-        <button id="btn-animate" class="btn btn-secondary" disabled>Bake Animations (~5s)</button>
+        <button id="btn-generate" class="btn btn-primary">Generate → Rig → Animate</button>
+        <div class="cta-section-label">Iterate Selected Model (~4s)</div>
+        <div class="two-col">
+          <button id="btn-rebake" class="btn btn-secondary" disabled>Re-Bake</button>
+          <button id="btn-mirror" class="btn btn-secondary" disabled title="Create mirrored Left/Right copy">Mirror L↔R</button>
+        </div>
+        <button id="btn-rig" class="btn btn-secondary" disabled>Apply Auto-Rig</button>
+        <button id="btn-animate" class="btn btn-secondary" disabled>Bake Animations</button>
+      </div>
+      </div>
+
+      <div id="stage-sidebar-panels" class="sidebar-group hidden">
+        <section class="panel">
+          <div class="panel-head">
+            <span>Stage / Assembly</span>
+            <span class="hint" id="stage-count-hint">0 items</span>
+          </div>
+          <label class="field-label" for="stage-name">Scene Name</label>
+          <input id="stage-name" class="text-input" type="text" placeholder="e.g. FPS Hands + Prop" value="Stage Assembly" />
+          <div class="three-col" style="margin-top:4px;gap:6px;">
+            <button type="button" id="btn-stage-fps-hands" class="btn btn-secondary btn-sm" title="Arrange first two items as FPS left/right hands">FPS Hands</button>
+            <button type="button" id="btn-stage-fps-cam" class="btn btn-secondary btn-sm" title="Toggle 70° first-person viewmodel camera">FPS Cam</button>
+            <button type="button" id="btn-stage-clear" class="btn btn-ghost btn-sm" title="Remove all models from Stage">Clear</button>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-head">
+            <span>Staged Models</span>
+            <span class="hint">Click below to add</span>
+          </div>
+          <div id="stage-items-list" class="stage-list">
+            <div class="hint" style="text-align:center;padding:12px 4px;">Click any Saved Model card below to spawn it into this scene.</div>
+          </div>
+        </section>
+
+        <section class="panel" id="stage-inspector">
+          <div class="panel-head">
+            <span>Transform &amp; Socket</span>
+            <span class="hint" id="stage-sel-label">None selected</span>
+          </div>
+          <div class="two-col" style="align-items:center;">
+            <div class="seg-group" id="stage-gizmo-group">
+              <button type="button" class="seg-btn active" data-gizmo="translate" title="Move (G)">Move</button>
+              <button type="button" class="seg-btn" data-gizmo="rotate" title="Rotate (R)">Rot</button>
+              <button type="button" class="seg-btn" data-gizmo="scale" title="Scale (S)">Scale</button>
+            </div>
+            <div style="display:flex;align-items:center;justify-content:flex-end;gap:8px;">
+              <label class="check-row" style="font-size:11px;gap:5px;">
+                <input id="stage-snap" type="checkbox" />
+                <span>Snap</span>
+              </label>
+              <button type="button" id="btn-stage-reset-xform" class="mini-btn" title="Reset local transform">Reset</button>
+            </div>
+          </div>
+
+          <div class="field-label" style="margin-top:4px;">Position (m)</div>
+          <div class="vec3-grid">
+            <input id="st-pos-x" class="num-input vec-inp" type="number" step="0.01" value="0" title="Position X" />
+            <input id="st-pos-y" class="num-input vec-inp" type="number" step="0.01" value="0" title="Position Y" />
+            <input id="st-pos-z" class="num-input vec-inp" type="number" step="0.01" value="0" title="Position Z" />
+          </div>
+
+          <div class="field-label" style="margin-top:4px;">Rotation (°)</div>
+          <div class="vec3-grid">
+            <input id="st-rot-x" class="num-input vec-inp" type="number" step="5" value="0" title="Rotation X deg" />
+            <input id="st-rot-y" class="num-input vec-inp" type="number" step="5" value="0" title="Rotation Y deg" />
+            <input id="st-rot-z" class="num-input vec-inp" type="number" step="5" value="0" title="Rotation Z deg" />
+          </div>
+
+          <div class="two-col" style="margin-top:4px;align-items:center;">
+            <label class="field-label" for="st-scale" style="margin:0;">Uniform Scale</label>
+            <input id="st-scale" class="num-input vec-inp" type="number" step="0.05" min="0.02" max="20" value="1" />
+          </div>
+
+          <div style="border-top:1px solid var(--border);margin:6px 0 2px;padding-top:6px;display:flex;flex-direction:column;gap:6px;">
+            <div>
+              <label class="field-label" for="stage-parent-select">Attach Parent</label>
+              <select id="stage-parent-select" class="select-input">
+                <option value="">World (Free)</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label" for="stage-socket-select">Socket / Bone</label>
+              <div style="display:flex;gap:6px;">
+                <select id="stage-socket-select" class="select-input" style="flex:1;">
+                  <option value="">Root (Origin)</option>
+                </select>
+                <button type="button" id="btn-stage-snap-socket" class="btn btn-secondary btn-sm" style="width:auto;padding:5px 9px;" title="Zero offset onto socket">Snap</button>
+              </div>
+            </div>
+            <div>
+              <label class="field-label" for="stage-clip-select">Animation Clip</label>
+              <select id="stage-clip-select" class="select-input">
+                <option value="">Rest Pose</option>
+              </select>
+            </div>
+          </div>
+        </section>
+
+        <div class="cta-stack">
+          <button id="btn-stage-export-glb" class="btn btn-primary" disabled>Export Combined GLB</button>
+          <div class="two-col">
+            <button id="btn-stage-copy-json" class="btn btn-secondary" disabled>Copy Socket JSON</button>
+            <button id="btn-stage-download-json" class="btn btn-secondary" disabled>Save JSON</button>
+          </div>
+        </div>
       </div>
     </aside>
 
@@ -310,6 +555,27 @@
               </select>
             </div>
             <button type="button" id="btn-skeleton" class="tb-btn">Bones</button>
+          </div>
+          <button type="button" id="btn-rig-guide" class="tb-btn" title="Preview & adjust skeleton landmarks live in 3D">Rig Guide</button>
+          <div class="stage-toolbar hidden" id="stage-toolbar">
+            <div class="seg-group" id="stage-tb-gizmo">
+              <button type="button" class="seg-btn active" data-gizmo="translate">Move (G)</button>
+              <button type="button" class="seg-btn" data-gizmo="rotate">Rotate (R)</button>
+              <button type="button" class="seg-btn" data-gizmo="scale">Scale (S)</button>
+            </div>
+            <button type="button" id="btn-stage-tb-fps" class="tb-btn">FPS Cam</button>
+            <div class="anim-player" id="stage-player">
+              <button type="button" id="btn-stage-play" class="tb-btn active">Pause</button>
+              <input id="stage-scrub" class="anim-scrub" type="range" min="0" max="1" step="0.005" value="0" />
+              <span id="stage-time" class="anim-time">0.0s</span>
+              <select id="stage-speed" class="tb-select" title="Stage playback speed">
+                <option value="0.25">0.25×</option>
+                <option value="0.5">0.5×</option>
+                <option value="1" selected>1×</option>
+                <option value="1.5">1.5×</option>
+                <option value="2">2×</option>
+              </select>
+            </div>
           </div>
           <select id="light-preset" class="tb-select" title="Lighting preset">
             <option value="studio" selected>Studio 3-Point</option>
@@ -358,6 +624,14 @@
           <div class="vp-empty-sub">Left-drag to orbit • Scroll to zoom • Right-drag to pan</div>
         </div>
 
+        <div class="rig-guide-hud hidden" id="rig-guide-hud">
+          <span class="rgh-label" id="rgh-label">Drag any joint dot to move • Right-click dot to reset</span>
+          <span class="rgh-badge hidden" id="rgh-count">0 edited</span>
+          <button type="button" class="tb-btn" id="btn-rgh-reset" title="Reset all manually dragged joint points">Reset Points</button>
+          <button type="button" class="tb-btn btn-rgh-apply" id="btn-rgh-apply" title="Re-rig mesh using your current joint positions">Apply &amp; Re-Rig</button>
+          <button type="button" class="tb-btn btn-rgh-apply-anim" id="btn-rgh-apply-anim" title="Re-rig and re-bake animations with your current joint positions">Rig &amp; Re-Animate</button>
+        </div>
+
         <div class="vp-hint">Orbit: Left-drag • Zoom: Wheel • Pan: Right-drag</div>
 
         <div class="job-drawer hidden" id="job-drawer">
@@ -399,6 +673,29 @@
       </div>
       <div class="modal-body">
         <img id="atlas-modal-img" class="atlas-img" alt="Texture atlas" />
+      </div>
+    </div>
+  </div>
+
+  <div class="modal hidden" id="batch-modal">
+    <div class="modal-card">
+      <div class="modal-head">
+        <span>Batch Generation Queue</span>
+        <button type="button" id="btn-close-batch" class="mini-btn">×</button>
+      </div>
+      <div class="modal-body" style="display:flex;flex-direction:column;gap:10px;align-items:stretch;">
+        <div class="dropzone" id="drop-batch" style="height:86px;">
+          <input type="file" id="file-batch" accept="image/*" multiple hidden />
+          <div class="drop-empty">
+            <div class="drop-title">Drop multiple concept images</div>
+            <div class="drop-sub">Runs sequentially using your current sidebar settings</div>
+          </div>
+        </div>
+        <div id="batch-list" class="batch-list"></div>
+        <div style="display:flex;gap:8px;justify-content:flex-end;">
+          <button type="button" id="btn-batch-clear" class="btn btn-ghost btn-sm">Clear</button>
+          <button type="button" id="btn-batch-run" class="btn btn-primary btn-sm" style="width:auto;padding:7px 14px;" disabled>Run Batch</button>
+        </div>
       </div>
     </div>
   </div>

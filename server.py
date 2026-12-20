@@ -74,7 +74,18 @@ from animator import DEFAULT_CLIPS as ANIM_DEFAULT_CLIPS, VALID_CLIPS as ANIM_VA
 from baker import optimize_glb, project_bake
 
 SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,96}$")
-ALLOWED_KEYS = {"baked", "raw", "rigged", "animated", "front", "back", "atlas"}
+ALLOWED_KEYS = {"baked", "raw", "rigged", "animated", "front", "back", "left", "right", "normal", "normal_back", "atlas", "normal_atlas", "roughness_atlas", "gamepack"}
+VALID_STYLES = ("pbr_clean", "hd_sculpt", "stylized", "lowpoly_flat", "ps1_retro", "pixel_3d")
+
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+from rigging import VALID_PRESETS as RIG_PRESETS, VALID_RIG_MODES as RIG_MODES, rig_mesh
+from animator import DEFAULT_CLIPS as ANIM_DEFAULT_CLIPS, VALID_CLIPS as ANIM_VALID_CLIPS, animate_mesh
+from baker import optimize_glb, project_bake
+from exporter import export_game_pack, export_stage_scene, mirror_model_folder
+
+BATCH_LOCK = threading.Lock()
+BATCH_STATE: Dict[str, Any] = {"running": False, "items": []}
 
 mimetypes.add_type("application/javascript", ".js")
 mimetypes.add_type("application/javascript", ".mjs")
@@ -91,6 +102,7 @@ JOB_STATE: Dict[str, Any] = {
     "stage": "Ready",
     "progress": 0,
     "model_id": None,
+    "final_view": None,
     "started_at": None,
     "finished_at": None,
     "error": None,
@@ -420,7 +432,14 @@ def _resolve_model_entry(model_id: str) -> Optional[Tuple[Path, Dict[str, Option
         "animated": d / "animated.glb",
         "front": d / "front.png",
         "back": d / "back.png",
+        "left": d / "left.png",
+        "right": d / "right.png",
+        "normal": d / "normal.png",
+        "normal_back": d / "normal_back.png",
         "atlas": d / "atlas.png",
+        "normal_atlas": d / "normal_atlas.png",
+        "roughness_atlas": d / "roughness_atlas.png",
+        "gamepack": d / "gamepack.zip",
     }
     return d, files, False
 
@@ -436,7 +455,13 @@ def _build_model_summary(model_id: str) -> Optional[Dict[str, Any]]:
     has_animated = bool(files["animated"] and files["animated"].is_file())
     has_front = bool(files["front"] and files["front"].is_file())
     has_back = bool(files["back"] and files["back"].is_file())
+    has_left = bool(files["left"] and files["left"].is_file())
+    has_right = bool(files["right"] and files["right"].is_file())
+    has_normal = bool(files["normal"] and files["normal"].is_file())
+    has_normal_back = bool(files["normal_back"] and files["normal_back"].is_file())
     has_atlas = bool(files["atlas"] and files["atlas"].is_file())
+    has_normal_atlas = bool(files["normal_atlas"] and files["normal_atlas"].is_file())
+    has_roughness_atlas = bool(files["roughness_atlas"] and files["roughness_atlas"].is_file())
 
     meta: Dict[str, Any] = {}
     meta_path = folder / "meta.json"
@@ -471,7 +496,13 @@ def _build_model_summary(model_id: str) -> Optional[Dict[str, Any]]:
         "has_animated": has_animated,
         "has_front": has_front,
         "has_back": has_back,
+        "has_left": has_left,
+        "has_right": has_right,
+        "has_normal": has_normal,
+        "has_normal_back": has_normal_back,
         "has_atlas": has_atlas,
+        "has_normal_atlas": has_normal_atlas,
+        "has_roughness_atlas": has_roughness_atlas,
         "stats": stats,
         "raw_stats": raw_stats,
         "rigged_stats": rigged_stats,
@@ -555,17 +586,34 @@ def _is_job_running() -> bool:
 
 
 def _run_generate_job(model_id: str, folder: Path, cfg: Dict[str, Any]) -> None:
+    ext_tmp: Optional[Path] = None
     try:
         front_png = folder / "front.png"
         back_png = folder / "back.png"
+        left_png = folder / "left.png"
+        right_png = folder / "right.png"
+        normal_png = folder / "normal.png"
+        normal_back_png = folder / "normal_back.png"
         raw_glb = folder / "raw_triposg.glb"
         baked_glb = folder / "model.glb"
         atlas_png = folder / "atlas.png"
+        normal_atlas_png = folder / "normal_atlas.png"
+        roughness_atlas_png = folder / "roughness_atlas.png"
+        rigged_glb = folder / "rigged.glb"
+        anim_glb = folder / "animated.glb"
 
         mode = str(cfg.get("mode", "creature"))
         bg_remove = str(cfg.get("bg_remove", "auto"))
+        auto_rig = bool(cfg.get("auto_rig", False)) and mode != "raw"
+        rig_cfg = cfg.get("rig") or {}
+        if auto_rig and (rig_cfg.get("preset") == "prop" or rig_cfg.get("rig_mode") == "none"):
+            auto_rig = False
+        auto_animate = bool(cfg.get("auto_animate", False)) and auto_rig
+        anim_cfg = cfg.get("animate") or {}
+        if anim_cfg.get("external_anim_path"):
+            ext_tmp = Path(anim_cfg["external_anim_path"])
 
-        _set_job(stage="Preparing input image...", progress=5)
+        _set_job(stage="Preparing input image...", progress=4)
         gen_input = front_png
         if bg_remove == "auto":
             try:
@@ -577,9 +625,9 @@ def _run_generate_job(model_id: str, folder: Path, cfg: Dict[str, Any]) -> None:
                 gen_input = front_png
 
         if WARM_WORKER.loaded:
-            _set_job(stage="Using warm TripoSG pipeline...", progress=22)
+            _set_job(stage="Using warm TripoSG pipeline...", progress=20)
         else:
-            _set_job(stage="Starting TripoSG worker (first run only)...", progress=8)
+            _set_job(stage="Starting TripoSG worker (first run only)...", progress=6)
 
         pipeline_ready = WARM_WORKER.loaded
 
@@ -593,21 +641,21 @@ def _run_generate_job(model_id: str, folder: Path, cfg: Dict[str, Any]) -> None:
                 m_load = re.search(r"(\d+)/(\d+)\s+\[", ln)
                 if m_load:
                     done, tot = int(m_load.group(1)), max(1, int(m_load.group(2)))
-                    _set_job(stage=f"Loading weights {done}/{tot}...", progress=12 + int(8 * min(1.0, done / tot)))
+                    _set_job(stage=f"Loading weights {done}/{tot}...", progress=12 + int(7 * min(1.0, done / tot)))
             elif "Moving pipeline to" in ln:
-                _set_job(stage="Uploading weights to GPU...", progress=21)
+                _set_job(stage="Uploading weights to GPU...", progress=20)
             elif "Loaded pipeline" in ln or "Using warm pipeline" in ln:
                 pipeline_ready = True
-                _set_job(stage="Generating 3D shape...", progress=24)
+                _set_job(stage="Generating 3D shape...", progress=22)
             elif "step 1 query" in ln:
-                _set_job(stage="Extracting SDF octree mesh...", progress=68)
+                _set_job(stage="Extracting SDF octree mesh...", progress=60)
             elif "final grids shape" in ln:
-                _set_job(stage="Running Marching Cubes...", progress=76)
+                _set_job(stage="Running Marching Cubes...", progress=68)
             elif pipeline_ready and "Loading pipeline components" not in ln:
                 m = re.search(r"(\d+)/(\d+)\s+\[", ln)
                 if m:
                     done, tot = int(m.group(1)), max(1, int(m.group(2)))
-                    _set_job(stage=f"Denoising {done}/{tot} steps...", progress=24 + int(42 * min(1.0, done / tot)))
+                    _set_job(stage=f"Denoising {done}/{tot} steps...", progress=22 + int(36 * min(1.0, done / tot)))
 
         WARM_WORKER.generate(
             {
@@ -627,57 +675,183 @@ def _run_generate_job(model_id: str, folder: Path, cfg: Dict[str, Any]) -> None:
         if not raw_glb.is_file():
             raise RuntimeError("TripoSG did not produce raw_triposg.glb.")
 
+        final_view = "raw"
+
         if mode == "raw" and cfg.get("optimize"):
-            _set_job(stage="Optimizing raw GLB via gltfpack...", progress=86)
+            _set_job(stage="Optimizing raw GLB via gltfpack...", progress=82)
             tmp_opt = folder / "raw_triposg_opt.glb"
             optimize_glb(raw_glb, tmp_opt, on_line=_append_log)
             if tmp_opt.is_file():
                 tmp_opt.replace(raw_glb)
 
         if mode != "raw":
-            _set_job(stage="Decimating & baking texture atlas (Blender)...", progress=82)
+            _set_job(stage="Decimating & baking texture atlas (Blender)...", progress=72)
+            if not normal_png.is_file() and not normal_back_png.is_file() and not cfg.get("auto_pbr") and normal_atlas_png.is_file():
+                try:
+                    normal_atlas_png.unlink()
+                except Exception:
+                    pass
+            if not cfg.get("auto_pbr") and roughness_atlas_png.is_file():
+                try:
+                    roughness_atlas_png.unlink()
+                except Exception:
+                    pass
             project_bake(
                 input_glb=raw_glb,
                 front_path=front_png,
                 output_glb=baked_glb,
                 back_path=back_png if back_png.is_file() else None,
+                left_path=left_png if left_png.is_file() else None,
+                right_path=right_png if right_png.is_file() else None,
+                normal_path=normal_png if normal_png.is_file() else None,
+                normal_back_path=normal_back_png if normal_back_png.is_file() else None,
+                normal_mode=str(cfg.get("normal_mode", "project")),
+                normal_strength=float(cfg.get("normal_strength", 1.0)),
+                auto_pbr=bool(cfg.get("auto_pbr", False)),
+                out_normal_atlas=normal_atlas_png if (normal_png.is_file() or normal_back_png.is_file() or cfg.get("auto_pbr")) else None,
+                out_roughness_atlas=roughness_atlas_png if cfg.get("auto_pbr") else None,
                 out_atlas=atlas_png,
                 target_faces=int(cfg.get("target_faces", 8000)),
                 target_height=float(cfg.get("target_height", 1.75)),
+                scale_mode=str(cfg.get("scale_mode", "height")),
+                snap_grid=float(cfg.get("snap_grid", 2.0)),
                 tex_size=int(cfg.get("tex_size", 512)),
                 uv_mode=str(cfg.get("uv_mode", "front_back")),
                 pivot=str(cfg.get("pivot", "bottom")),
                 front_axis=str(cfg.get("front_axis", "-y")),
                 ps1=bool(cfg.get("ps1", False)),
+                style=str(cfg.get("visual_style", "ps1_retro" if cfg.get("ps1") else "pbr_clean")),
                 optimize=bool(cfg.get("optimize", False)),
                 on_line=_append_log,
                 on_proc=_set_active_proc,
             )
             if CANCEL_EVENT.is_set():
                 raise _JobCanceledError("Job canceled.")
+            final_view = "baked"
 
-        _set_job(status="done", stage="Complete!", progress=100, finished_at=time.time(), model_id=model_id, error=None)
+        rig_ok = False
+        if auto_rig and final_view == "baked":
+            r_preset = str(rig_cfg.get("preset") or "biped")
+            r_mode = str(rig_cfg.get("rig_mode") or "blender_auto")
+            _set_job(stage=f"Auto-rigging ({r_preset} via {r_mode})...", progress=84)
+
+            def on_chain_rig(ln: str) -> None:
+                _append_log(ln)
+                if "Created " in ln and " bones" in ln:
+                    _set_job(stage="Computing skinning weights...", progress=89)
+
+            info_rig = rig_mesh(
+                input_glb=baked_glb,
+                output_glb=rigged_glb,
+                preset=r_preset,
+                rig_mode=r_mode,
+                normalize=bool(rig_cfg.get("normalize", True)),
+                front_axis=str(cfg.get("front_axis", "-y")),
+                hip_offset=float(rig_cfg.get("hip_offset", 0.0)),
+                shoulder_offset=float(rig_cfg.get("shoulder_offset", 0.0)),
+                shoulder_scale=float(rig_cfg.get("shoulder_scale", 1.0)),
+                leg_scale=float(rig_cfg.get("leg_scale", 1.0)),
+                tail_pitch=float(rig_cfg.get("tail_pitch", 0.0)),
+                joint_overrides=rig_cfg.get("joint_overrides") or None,
+                on_line=on_chain_rig,
+                on_proc=_set_active_proc,
+            )
+            if CANCEL_EVENT.is_set():
+                raise _JobCanceledError("Job canceled.")
+            if info_rig.get("rigged") and rigged_glb.is_file():
+                _update_meta_field(folder, "rig", info_rig)
+                rig_ok = True
+                final_view = "rigged"
+
+        anim_ok = False
+        clip_cnt = 0
+        if auto_animate and rig_ok:
+            clips = list(anim_cfg.get("clips") or [])
+            if clips or (ext_tmp and ext_tmp.is_file()):
+                _set_job(stage="Baking animations (Blender)...", progress=92)
+
+                def on_chain_anim(ln: str) -> None:
+                    _append_log(ln)
+                    if "Baked procedural clip" in ln or "Retargeted external clip" in ln:
+                        _set_job(stage=ln.strip().replace("[ANIM] ", ""), progress=96)
+
+                info_anim = animate_mesh(
+                    input_glb=rigged_glb,
+                    output_glb=anim_glb,
+                    clips=clips,
+                    external_anim_glb=str(ext_tmp) if ext_tmp else None,
+                    in_place=bool(anim_cfg.get("in_place", True)),
+                    on_line=on_chain_anim,
+                    on_proc=_set_active_proc,
+                )
+                if CANCEL_EVENT.is_set():
+                    raise _JobCanceledError("Job canceled.")
+                _update_meta_field(folder, "animations", info_anim)
+                clip_cnt = len(info_anim.get("clips") or [])
+                anim_ok = anim_glb.is_file()
+                if anim_ok:
+                    final_view = "animated"
+
+        if anim_ok:
+            done_stage = f"Generated, rigged & baked {clip_cnt} clip{'' if clip_cnt == 1 else 's'}!"
+        elif rig_ok:
+            done_stage = "Generated & auto-rigged!"
+        else:
+            done_stage = "Complete!"
+
+        _set_job(
+            status="done",
+            stage=done_stage,
+            progress=100,
+            finished_at=time.time(),
+            model_id=model_id,
+            final_view=final_view,
+            error=None,
+        )
     except _JobCanceledError as e:
         _append_log(f"[STUDIO] {e}")
-        _set_job(status="canceled", stage="Canceled", finished_at=time.time(), error=None)
+        _set_job(status="canceled", stage="Canceled", finished_at=time.time(), final_view=None, error=None)
     except Exception as e:
         if CANCEL_EVENT.is_set():
-            _set_job(status="canceled", stage="Canceled", finished_at=time.time(), error=None)
+            _set_job(status="canceled", stage="Canceled", finished_at=time.time(), final_view=None, error=None)
             return
         _append_log(f"[ERROR] {e}")
-        _set_job(status="error", stage="Failed", finished_at=time.time(), error=str(e))
+        _set_job(status="error", stage="Failed", finished_at=time.time(), final_view=None, error=str(e))
+    finally:
+        if ext_tmp and ext_tmp.is_file():
+            try:
+                ext_tmp.unlink()
+            except Exception:
+                pass
 
 
 def _run_rebake_job(model_id: str, folder: Path, cfg: Dict[str, Any]) -> None:
     try:
         front_png = folder / "front.png"
         back_png = folder / "back.png"
+        left_png = folder / "left.png"
+        right_png = folder / "right.png"
+        normal_png = folder / "normal.png"
+        normal_back_png = folder / "normal_back.png"
         raw_glb = folder / "raw_triposg.glb"
         baked_glb = folder / "model.glb"
         atlas_png = folder / "atlas.png"
+        normal_atlas_png = folder / "normal_atlas.png"
+        roughness_atlas_png = folder / "roughness_atlas.png"
 
         if not raw_glb.is_file() or not front_png.is_file():
             raise RuntimeError("Missing raw_triposg.glb or front.png for re-bake.")
+
+        if not normal_png.is_file() and not normal_back_png.is_file() and not cfg.get("auto_pbr") and normal_atlas_png.is_file():
+            try:
+                normal_atlas_png.unlink()
+            except Exception:
+                pass
+        if not cfg.get("auto_pbr") and roughness_atlas_png.is_file():
+            try:
+                roughness_atlas_png.unlink()
+            except Exception:
+                pass
 
         _set_job(stage="Re-baking atlas & decimation (Blender)...", progress=25)
         project_bake(
@@ -685,14 +859,26 @@ def _run_rebake_job(model_id: str, folder: Path, cfg: Dict[str, Any]) -> None:
             front_path=front_png,
             output_glb=baked_glb,
             back_path=back_png if back_png.is_file() else None,
+            left_path=left_png if left_png.is_file() else None,
+            right_path=right_png if right_png.is_file() else None,
+            normal_path=normal_png if normal_png.is_file() else None,
+            normal_back_path=normal_back_png if normal_back_png.is_file() else None,
+            normal_mode=str(cfg.get("normal_mode", "project")),
+            normal_strength=float(cfg.get("normal_strength", 1.0)),
+            auto_pbr=bool(cfg.get("auto_pbr", False)),
+            out_normal_atlas=normal_atlas_png if (normal_png.is_file() or normal_back_png.is_file() or cfg.get("auto_pbr")) else None,
+            out_roughness_atlas=roughness_atlas_png if cfg.get("auto_pbr") else None,
             out_atlas=atlas_png,
             target_faces=int(cfg.get("target_faces", 8000)),
             target_height=float(cfg.get("target_height", 1.75)),
+            scale_mode=str(cfg.get("scale_mode", "height")),
+            snap_grid=float(cfg.get("snap_grid", 2.0)),
             tex_size=int(cfg.get("tex_size", 512)),
             uv_mode=str(cfg.get("uv_mode", "front_back")),
             pivot=str(cfg.get("pivot", "bottom")),
             front_axis=str(cfg.get("front_axis", "-y")),
             ps1=bool(cfg.get("ps1", False)),
+            style=str(cfg.get("visual_style", "ps1_retro" if cfg.get("ps1") else "pbr_clean")),
             optimize=bool(cfg.get("optimize", False)),
             on_line=_append_log,
             on_proc=_set_active_proc,
@@ -709,6 +895,28 @@ def _run_rebake_job(model_id: str, folder: Path, cfg: Dict[str, Any]) -> None:
             return
         _append_log(f"[ERROR] {e}")
         _set_job(status="error", stage="Failed", finished_at=time.time(), error=str(e))
+
+
+def _sanitize_joint_overrides(raw: Any) -> Dict[str, List[float]]:
+    if not isinstance(raw, dict):
+        return {}
+    out: Dict[str, List[float]] = {}
+    for k, v in raw.items():
+        if len(out) >= 128:
+            break
+        ks = str(k).strip()
+        if not re.match(r"^[A-Za-z0-9_]+\.(head|tail)$", ks):
+            continue
+        if not isinstance(v, (list, tuple)) or len(v) != 3:
+            continue
+        try:
+            vals = [float(v[0]), float(v[1]), float(v[2])]
+        except (TypeError, ValueError):
+            continue
+        if not all(x == x and abs(x) != float("inf") for x in vals):
+            continue
+        out[ks] = [round(max(-0.5, min(1.5, x)), 5) for x in vals]
+    return out
 
 
 def _run_rig_job(model_id: str, folder: Path, cfg: Dict[str, Any]) -> None:
@@ -740,8 +948,11 @@ def _run_rig_job(model_id: str, folder: Path, cfg: Dict[str, Any]) -> None:
             normalize=bool(cfg.get("normalize", True)),
             front_axis=str(cfg.get("front_axis") or "-y"),
             hip_offset=float(cfg.get("hip_offset", 0.0)),
+            shoulder_offset=float(cfg.get("shoulder_offset", 0.0)),
             shoulder_scale=float(cfg.get("shoulder_scale", 1.0)),
+            leg_scale=float(cfg.get("leg_scale", 1.0)),
             tail_pitch=float(cfg.get("tail_pitch", 0.0)),
+            joint_overrides=cfg.get("joint_overrides") or None,
             on_line=on_rig_line,
             on_proc=_set_active_proc,
         )
@@ -749,9 +960,30 @@ def _run_rig_job(model_id: str, folder: Path, cfg: Dict[str, Any]) -> None:
             raise _JobCanceledError("Rigging canceled.")
         if info.get("rigged"):
             _update_meta_field(folder, "rig", info)
-            _set_job(status="done", stage=f"Auto-rig complete ({info.get('bones', 0)} bones)!", progress=100, finished_at=time.time(), model_id=model_id, error=None)
+            auto_animate = bool(cfg.get("auto_animate", False))
+            anim_cfg = cfg.get("animate") or {}
+            clips = list(anim_cfg.get("clips") or [])
+            out_rigged = folder / "rigged.glb"
+            if auto_animate and clips and out_rigged.is_file():
+                _set_job(stage=f"Baking {len(clips)} animation clips...", progress=78)
+                anim_glb = folder / "animated.glb"
+                anim_info = animate_mesh(
+                    input_glb=out_rigged,
+                    output_glb=anim_glb,
+                    clips=clips,
+                    in_place=bool(anim_cfg.get("in_place", True)),
+                    on_line=on_rig_line,
+                    on_proc=_set_active_proc,
+                )
+                if CANCEL_EVENT.is_set():
+                    raise _JobCanceledError("Rig & animate canceled.")
+                if anim_info.get("animated") and anim_glb.is_file():
+                    _update_meta_field(folder, "animations", anim_info)
+                    _set_job(status="done", stage=f"Rigged ({info.get('bones', 0)}b) & baked {len(anim_info.get('clips') or [])} clips!", progress=100, finished_at=time.time(), model_id=model_id, final_view="animated", error=None)
+                    return
+            _set_job(status="done", stage=f"Auto-rig complete ({info.get('bones', 0)} bones)!", progress=100, finished_at=time.time(), model_id=model_id, final_view="rigged", error=None)
         else:
-            _set_job(status="done", stage="Rigging skipped (static/none)", progress=100, finished_at=time.time(), model_id=model_id, error=None)
+            _set_job(status="done", stage="Rigging skipped (static/none)", progress=100, finished_at=time.time(), model_id=model_id, final_view="baked", error=None)
     except _JobCanceledError as e:
         _append_log(f"[STUDIO] {e}")
         _set_job(status="canceled", stage="Canceled", finished_at=time.time(), error=None)
@@ -797,6 +1029,7 @@ def _run_animate_job(model_id: str, folder: Path, cfg: Dict[str, Any]) -> None:
             progress=100,
             finished_at=time.time(),
             model_id=model_id,
+            final_view="animated",
             error=None,
         )
     except _JobCanceledError as e:
@@ -903,6 +1136,11 @@ class StudioHandler(BaseHTTPRequestHandler):
             self._send_json(doc)
             return
 
+        if path == "/api/batch":
+            with BATCH_LOCK:
+                self._send_json(dict(BATCH_STATE))
+            return
+
         if path == "/api/models":
             self._send_json({"models": _list_models()})
             return
@@ -919,7 +1157,7 @@ class StudioHandler(BaseHTTPRequestHandler):
             self._send_json(snap)
             return
 
-        m = re.match(r"^/api/files/([a-zA-Z0-9_-]+)/([a-z]+)$", path)
+        m = re.match(r"^/api/files/([a-zA-Z0-9_-]+)/([a-z_]+)$", path)
         if m:
             model_id, key = m.group(1), m.group(2)
             if key not in ALLOWED_KEYS:
@@ -963,55 +1201,131 @@ class StudioHandler(BaseHTTPRequestHandler):
             folder.mkdir(parents=True, exist_ok=True)
             try:
                 _decode_data_url_to_png(body["front_data_url"], folder / "front.png")
-                if body.get("back_data_url"):
-                    _decode_data_url_to_png(body["back_data_url"], folder / "back.png")
+                for slot in ("back", "left", "right", "normal", "normal_back"):
+                    if body.get(f"{slot}_data_url"):
+                        _decode_data_url_to_png(body[f"{slot}_data_url"], folder / f"{slot}.png")
             except Exception as e:
                 shutil.rmtree(folder, ignore_errors=True)
                 self._send_json({"error": f"Failed to decode image: {e}"}, 400)
                 return
 
             mode = str(body.get("mode") or "creature")
-            if mode not in ("creature", "prop", "ps1", "raw"):
+            if mode not in ("creature", "prop", "hand", "head", "modular", "ps1", "raw"):
                 mode = "creature"
             front_axis = str(body.get("front_axis") or "-y")
             if front_axis not in ("-y", "+y", "-x", "+x"):
                 front_axis = "-y"
-            uv_mode = str(body.get("uv_mode") or ("box" if mode == "prop" else "front_back"))
-            if uv_mode not in ("front_back", "box"):
+            uv_mode = str(body.get("uv_mode") or ("box" if mode in ("prop", "modular") else "front_back"))
+            if uv_mode not in ("front_back", "quad", "box"):
                 uv_mode = "front_back"
-            pivot = str(body.get("pivot") or "bottom")
-            if pivot not in ("bottom", "center", "handle"):
+            pivot = str(body.get("pivot") or ("wrist" if mode == "hand" else "bottom"))
+            if pivot not in ("bottom", "center", "handle", "wrist"):
                 pivot = "bottom"
-            def_faces = 6000 if mode == "prop" else (1800 if mode == "ps1" else 8000)
+            scale_mode = str(body.get("scale_mode") or ("longest" if mode == "hand" else ("grid" if mode == "modular" else "height")))
+            if scale_mode not in ("height", "longest", "grid"):
+                scale_mode = "height"
+            snap_grid = max(0.1, min(20.0, float(body.get("snap_grid", 2.0))))
+            visual_style = str(body.get("visual_style") or ("ps1_retro" if body.get("ps1") or mode == "ps1" else "pbr_clean"))
+            if visual_style not in VALID_STYLES:
+                visual_style = "pbr_clean"
+            normal_mode = str(body.get("normal_mode") or "project")
+            if normal_mode not in ("project", "uv"):
+                normal_mode = "project"
+            normal_strength = max(0.0, min(2.0, float(body.get("normal_strength", 1.0))))
+            auto_pbr = bool(body.get("auto_pbr", False))
+            def_faces = 6000 if mode in ("prop", "modular") else (1800 if mode == "ps1" else 8000)
             def_tex = 256 if mode == "ps1" else 512
-            def_h = 1.0 if mode == "prop" else 1.75
+            def_h = 0.42 if mode == "hand" else (0.38 if mode == "head" else (1.0 if mode == "prop" else 1.75))
             params = {
                 "steps": max(5, min(100, int(body.get("steps", 35)))),
                 "octree_depth": int(body.get("octree_depth", 8)) if int(body.get("octree_depth", 8)) in (7, 8, 9) else 8,
                 "seed": int(body.get("seed", 42)),
                 "target_faces": max(0, min(100000, int(body.get("target_faces", def_faces)))),
-                "target_height": max(0.1, min(20.0, float(body.get("target_height", def_h)))),
+                "target_height": max(0.05, min(20.0, float(body.get("target_height", def_h)))),
+                "scale_mode": scale_mode,
+                "snap_grid": snap_grid,
                 "tex_size": int(body.get("tex_size", def_tex)) if int(body.get("tex_size", def_tex)) in (128, 256, 512, 1024) else def_tex,
-                "ps1": bool(body.get("ps1", mode == "ps1")),
+                "visual_style": visual_style,
+                "ps1": (visual_style == "ps1_retro"),
                 "uv_mode": uv_mode,
                 "pivot": pivot,
+                "normal_mode": normal_mode,
+                "normal_strength": normal_strength,
+                "auto_pbr": auto_pbr,
                 "bg_remove": str(body.get("bg_remove", "auto")) if str(body.get("bg_remove", "auto")) in ("auto", "rembg", "none") else "auto",
                 "front_axis": front_axis,
                 "optimize": bool(body.get("optimize", False)),
             }
             _save_meta(folder, raw_name, mode, params)
+
+            auto_rig = bool(body.get("auto_rig", False)) and mode != "raw"
+            raw_rig = body.get("rig") if isinstance(body.get("rig"), dict) else {}
+            r_preset = str(raw_rig.get("preset") or "biped").lower()
+            if r_preset not in RIG_PRESETS:
+                r_preset = "biped"
+            r_mode = str(raw_rig.get("rig_mode") or "blender_auto").lower()
+            if r_mode not in RIG_MODES:
+                r_mode = "blender_auto"
+            rig_cfg = {
+                "preset": r_preset,
+                "rig_mode": r_mode,
+                "normalize": bool(raw_rig.get("normalize", True)),
+                "hip_offset": max(-0.15, min(0.15, float(raw_rig.get("hip_offset", 0.0)))),
+                "shoulder_offset": max(-0.15, min(0.15, float(raw_rig.get("shoulder_offset", 0.0)))),
+                "shoulder_scale": max(0.65, min(1.40, float(raw_rig.get("shoulder_scale", 1.0)))),
+                "leg_scale": max(0.65, min(1.50, float(raw_rig.get("leg_scale", 1.0)))),
+                "tail_pitch": max(-0.45, min(0.45, float(raw_rig.get("tail_pitch", 0.0)))),
+                "joint_overrides": _sanitize_joint_overrides(raw_rig.get("joint_overrides")),
+            }
+            if r_preset == "prop" or r_mode == "none":
+                auto_rig = False
+
+            auto_animate = bool(body.get("auto_animate", False)) and auto_rig
+            raw_anim = body.get("animate") if isinstance(body.get("animate"), dict) else {}
+            raw_clips = raw_anim.get("clips")
+            anim_clips = [str(c) for c in raw_clips if str(c) in ANIM_VALID_CLIPS] if isinstance(raw_clips, list) else list(ANIM_DEFAULT_CLIPS)
+
+            ext_tmp_path: Optional[Path] = None
+            ext_data_url = raw_anim.get("external_data_url") if auto_animate else None
+            if ext_data_url:
+                try:
+                    fname = str(raw_anim.get("external_filename") or "clip.glb").lower()
+                    ext = ".fbx" if fname.endswith(".fbx") else (".gltf" if fname.endswith(".gltf") else ".glb")
+                    payload_b64 = ext_data_url.split(",", 1)[1] if "," in ext_data_url else ext_data_url
+                    ext_tmp_path = folder / f"_tmp_ext_anim_{int(time.time())}{ext}"
+                    ext_tmp_path.write_bytes(base64.b64decode(payload_b64))
+                except Exception as e:
+                    if ext_tmp_path and ext_tmp_path.is_file():
+                        ext_tmp_path.unlink(missing_ok=True)
+                    ext_tmp_path = None
+                    _append_log(f"[STUDIO] External anim skipped ({e})")
+
+            anim_cfg = {
+                "clips": anim_clips,
+                "in_place": bool(raw_anim.get("in_place", True)),
+                "external_anim_path": str(ext_tmp_path) if ext_tmp_path else None,
+            }
+
             with JOB_LOCK:
                 if JOB_STATE["status"] == "running":
+                    if ext_tmp_path and ext_tmp_path.is_file():
+                        ext_tmp_path.unlink(missing_ok=True)
                     self._send_json({"error": "Another job is already running."}, 409)
                     return
                 CANCEL_EVENT.clear()
+                chain_desc = ""
+                if auto_animate:
+                    chain_desc = f" -> rig({r_preset}) -> animate({len(anim_clips)} clips)"
+                elif auto_rig:
+                    chain_desc = f" -> rig({r_preset})"
                 JOB_STATE.update({
                     "status": "running", "kind": "generate", "stage": "Queued...",
-                    "progress": 2, "model_id": model_id, "started_at": time.time(),
+                    "progress": 2, "model_id": model_id, "final_view": None, "started_at": time.time(),
                     "finished_at": None, "error": None,
-                    "logs": [f"[STUDIO] Starting generation: {raw_name} ({model_id})"],
+                    "logs": [f"[STUDIO] Starting generation: {raw_name} ({model_id}){chain_desc}"],
                 })
-            threading.Thread(target=_run_generate_job, args=(model_id, folder, {**params, "mode": mode}), daemon=True).start()
+            cfg = {**params, "mode": mode, "auto_rig": auto_rig, "rig": rig_cfg, "auto_animate": auto_animate, "animate": anim_cfg}
+            threading.Thread(target=_run_generate_job, args=(model_id, folder, cfg), daemon=True).start()
             self._send_json({"model_id": model_id, "status": "running"}, 202)
             return
 
@@ -1031,36 +1345,55 @@ class StudioHandler(BaseHTTPRequestHandler):
             try:
                 if body.get("front_data_url"):
                     _decode_data_url_to_png(body["front_data_url"], folder / "front.png")
-                if body.get("clear_back") and (folder / "back.png").is_file():
-                    (folder / "back.png").unlink()
-                elif body.get("back_data_url"):
-                    _decode_data_url_to_png(body["back_data_url"], folder / "back.png")
+                for slot in ("back", "left", "right", "normal", "normal_back"):
+                    if body.get(f"clear_{slot}") and (folder / f"{slot}.png").is_file():
+                        (folder / f"{slot}.png").unlink()
+                    elif body.get(f"{slot}_data_url"):
+                        _decode_data_url_to_png(body[f"{slot}_data_url"], folder / f"{slot}.png")
             except Exception as e:
                 self._send_json({"error": f"Failed to decode image: {e}"}, 400)
                 return
 
             mode = str(body.get("mode") or "creature")
-            if mode not in ("creature", "prop", "ps1"):
+            if mode not in ("creature", "prop", "hand", "head", "modular", "ps1"):
                 mode = "creature"
             front_axis = str(body.get("front_axis") or "-y")
             if front_axis not in ("-y", "+y", "-x", "+x"):
                 front_axis = "-y"
-            uv_mode = str(body.get("uv_mode") or ("box" if mode == "prop" else "front_back"))
-            if uv_mode not in ("front_back", "box"):
+            uv_mode = str(body.get("uv_mode") or ("box" if mode in ("prop", "modular") else "front_back"))
+            if uv_mode not in ("front_back", "quad", "box"):
                 uv_mode = "front_back"
-            pivot = str(body.get("pivot") or "bottom")
-            if pivot not in ("bottom", "center", "handle"):
+            pivot = str(body.get("pivot") or ("wrist" if mode == "hand" else "bottom"))
+            if pivot not in ("bottom", "center", "handle", "wrist"):
                 pivot = "bottom"
+            scale_mode = str(body.get("scale_mode") or ("longest" if mode == "hand" else ("grid" if mode == "modular" else "height")))
+            if scale_mode not in ("height", "longest", "grid"):
+                scale_mode = "height"
+            snap_grid = max(0.1, min(20.0, float(body.get("snap_grid", 2.0))))
+            visual_style = str(body.get("visual_style") or ("ps1_retro" if body.get("ps1") or mode == "ps1" else "pbr_clean"))
+            if visual_style not in VALID_STYLES:
+                visual_style = "pbr_clean"
+            normal_mode = str(body.get("normal_mode") or "project")
+            if normal_mode not in ("project", "uv"):
+                normal_mode = "project"
+            normal_strength = max(0.0, min(2.0, float(body.get("normal_strength", 1.0))))
+            auto_pbr = bool(body.get("auto_pbr", False))
             params = {
                 "steps": int(body.get("steps", 35)),
                 "octree_depth": int(body.get("octree_depth", 8)),
                 "seed": int(body.get("seed", 42)),
-                "target_faces": max(0, min(100000, int(body.get("target_faces", 6000 if mode == "prop" else 8000)))),
-                "target_height": max(0.1, min(20.0, float(body.get("target_height", 1.0 if mode == "prop" else 1.75)))),
+                "target_faces": max(0, min(100000, int(body.get("target_faces", 6000 if mode in ("prop", "modular") else 8000)))),
+                "target_height": max(0.05, min(20.0, float(body.get("target_height", 0.42 if mode == "hand" else (1.0 if mode == "prop" else 1.75))))),
+                "scale_mode": scale_mode,
+                "snap_grid": snap_grid,
                 "tex_size": int(body.get("tex_size", 512)) if int(body.get("tex_size", 512)) in (128, 256, 512, 1024) else 512,
-                "ps1": bool(body.get("ps1", mode == "ps1")),
+                "visual_style": visual_style,
+                "ps1": (visual_style == "ps1_retro"),
                 "uv_mode": uv_mode,
                 "pivot": pivot,
+                "normal_mode": normal_mode,
+                "normal_strength": normal_strength,
+                "auto_pbr": auto_pbr,
                 "bg_remove": str(body.get("bg_remove", "auto")),
                 "front_axis": front_axis,
                 "optimize": bool(body.get("optimize", False)),
@@ -1110,14 +1443,25 @@ class StudioHandler(BaseHTTPRequestHandler):
             front_axis = str(body.get("front_axis") or "-y")
             if front_axis not in ("-y", "+y", "-x", "+x"):
                 front_axis = "-y"
+            raw_anim = body.get("animate") if isinstance(body.get("animate"), dict) else {}
+            raw_clips = raw_anim.get("clips")
+            anim_clips = [str(c) for c in raw_clips if str(c) in ANIM_VALID_CLIPS] if isinstance(raw_clips, list) else list(ANIM_DEFAULT_CLIPS)
             rig_cfg = {
                 "preset": preset,
                 "rig_mode": rig_mode,
                 "normalize": bool(body.get("normalize", True)),
                 "front_axis": front_axis,
                 "hip_offset": max(-0.15, min(0.15, float(body.get("hip_offset", 0.0)))),
-                "shoulder_scale": max(0.70, min(1.35, float(body.get("shoulder_scale", 1.0)))),
+                "shoulder_offset": max(-0.15, min(0.15, float(body.get("shoulder_offset", 0.0)))),
+                "shoulder_scale": max(0.65, min(1.40, float(body.get("shoulder_scale", 1.0)))),
+                "leg_scale": max(0.65, min(1.50, float(body.get("leg_scale", 1.0)))),
                 "tail_pitch": max(-0.45, min(0.45, float(body.get("tail_pitch", 0.0)))),
+                "joint_overrides": _sanitize_joint_overrides(body.get("joint_overrides")),
+                "auto_animate": bool(body.get("auto_animate", False)),
+                "animate": {
+                    "clips": anim_clips,
+                    "in_place": bool(raw_anim.get("in_place", True)),
+                },
             }
             with JOB_LOCK:
                 if JOB_STATE["status"] == "running":
@@ -1189,12 +1533,296 @@ class StudioHandler(BaseHTTPRequestHandler):
             self._send_json({"model_id": src_id, "status": "running"}, 202)
             return
 
+        if path == "/api/export-pack":
+            model_id = str(body.get("model_id") or "")
+            resolved = _resolve_model_entry(model_id)
+            if not resolved:
+                self._send_json({"error": "Model not found."}, 404)
+                return
+            folder, _files, _is_builtin = resolved
+            out_zip = folder / "gamepack.zip"
+            try:
+                res = export_game_pack(folder, model_id, out_zip, on_line=_append_log, on_proc=_set_active_proc)
+                res["download_url"] = f"/api/files/{model_id}/gamepack?download=1"
+                self._send_json(res, 200)
+            except Exception as e:
+                self._send_json({"error": str(e)}, 500)
+            return
+
+        if path == "/api/mirror":
+            if _is_job_running():
+                self._send_json({"error": "Another job is already running."}, 409)
+                return
+            src_id = str(body.get("model_id") or "")
+            resolved = _resolve_model_entry(src_id)
+            if not resolved:
+                self._send_json({"error": "Model not found."}, 404)
+                return
+            src_folder, _src_files, _builtin = resolved
+            meta_f = src_folder / "meta.json"
+            base_name = src_id
+            if meta_f.is_file():
+                try:
+                    base_name = json.loads(meta_f.read_text(encoding="utf-8")).get("name") or src_id
+                except Exception:
+                    pass
+            new_name = f"{base_name} (Mirrored)"
+            if "Right" in base_name:
+                new_name = base_name.replace("Right", "Left")
+            elif "Left" in base_name:
+                new_name = base_name.replace("Left", "Right")
+            dst_id = f"{_slugify(new_name)}_{dt.datetime.now().strftime('%Y%m%d_%H%M%S')}"
+            dst_folder = STORAGE_DIR / dst_id
+
+            with JOB_LOCK:
+                CANCEL_EVENT.clear()
+                JOB_STATE.update({
+                    "status": "running", "kind": "mirror", "stage": "Mirroring L<->R (Blender)...",
+                    "progress": 25, "model_id": dst_id, "final_view": None,
+                    "started_at": time.time(), "finished_at": None, "error": None,
+                    "logs": [f"[MIRROR] Creating mirrored copy of {src_id} -> {dst_id}"],
+                })
+
+            def _run_mirror():
+                try:
+                    info = mirror_model_folder(src_folder, dst_folder, new_name, on_line=_append_log, on_proc=_set_active_proc)
+                    _set_job(
+                        status="done",
+                        stage=f"Mirrored ({info.get('preset') or 'mesh'})!",
+                        progress=100,
+                        finished_at=time.time(),
+                        model_id=dst_id,
+                        final_view=info.get("final_view", "baked"),
+                        error=None,
+                    )
+                except Exception as e:
+                    _append_log(f"[ERROR] {e}")
+                    _set_job(status="error", stage="Failed", finished_at=time.time(), final_view=None, error=str(e))
+
+            threading.Thread(target=_run_mirror, daemon=True).start()
+            self._send_json({"model_id": dst_id, "status": "running"}, 202)
+            return
+
+        if path == "/api/batch":
+            if _is_job_running():
+                self._send_json({"error": "Another job is already running."}, 409)
+                return
+            items = body.get("items") or []
+            settings = body.get("settings") or {}
+            if not isinstance(items, list) or not items:
+                self._send_json({"error": "Provide at least one image in items[]."}, 400)
+                return
+            if len(items) > 40:
+                self._send_json({"error": "Batch queue capped at 40 items."}, 400)
+                return
+
+            with BATCH_LOCK:
+                BATCH_STATE["running"] = True
+                BATCH_STATE["items"] = [
+                    {"index": i, "name": str(it.get("name") or f"item_{i+1}"), "status": "queued", "model_id": None, "error": None}
+                    for i, it in enumerate(items)
+                ]
+
+            def _run_batch():
+                CANCEL_EVENT.clear()
+                for idx, it in enumerate(items):
+                    if CANCEL_EVENT.is_set():
+                        with BATCH_LOCK:
+                            BATCH_STATE["items"][idx]["status"] = "canceled"
+                        continue
+                    with BATCH_LOCK:
+                        BATCH_STATE["items"][idx]["status"] = "running"
+                    nm = str(it.get("name") or f"batch_{idx+1}").strip() or f"batch_{idx+1}"
+                    mid = f"{_slugify(nm)}_{dt.datetime.now().strftime('%Y%m%d_%H%M%S')}_{idx}"
+                    fld = STORAGE_DIR / mid
+                    fld.mkdir(parents=True, exist_ok=True)
+                    try:
+                        _decode_data_url_to_png(it["front_data_url"], fld / "front.png")
+                    except Exception as e:
+                        shutil.rmtree(fld, ignore_errors=True)
+                        with BATCH_LOCK:
+                            BATCH_STATE["items"][idx]["status"] = "error"
+                            BATCH_STATE["items"][idx]["error"] = str(e)
+                        continue
+                    mode = str(settings.get("mode") or "prop")
+                    vs = str(settings.get("visual_style") or "pbr_clean")
+                    if vs not in VALID_STYLES:
+                        vs = "pbr_clean"
+                    params = {
+                        "steps": max(5, min(100, int(settings.get("steps", 35)))),
+                        "octree_depth": int(settings.get("octree_depth", 8)),
+                        "seed": int(settings.get("seed", 42)),
+                        "target_faces": int(settings.get("target_faces", 6000)),
+                        "target_height": float(settings.get("target_height", 1.0)),
+                        "scale_mode": str(settings.get("scale_mode", "height")),
+                        "snap_grid": float(settings.get("snap_grid", 2.0)),
+                        "tex_size": int(settings.get("tex_size", 512)),
+                        "visual_style": vs,
+                        "ps1": (vs == "ps1_retro"),
+                        "uv_mode": str(settings.get("uv_mode", "box")),
+                        "pivot": str(settings.get("pivot", "bottom")),
+                        "normal_mode": "project",
+                        "normal_strength": 1.0,
+                        "auto_pbr": bool(settings.get("auto_pbr", False)),
+                        "bg_remove": str(settings.get("bg_remove", "auto")),
+                        "front_axis": str(settings.get("front_axis", "-y")),
+                        "optimize": bool(settings.get("optimize", False)),
+                    }
+                    _save_meta(fld, nm, mode, params)
+                    with JOB_LOCK:
+                        JOB_STATE.update({
+                            "status": "running", "kind": "generate",
+                            "stage": f"[Batch {idx+1}/{len(items)}] {nm}...",
+                            "progress": 5, "model_id": mid, "final_view": None,
+                            "started_at": time.time(), "finished_at": None, "error": None,
+                            "logs": [f"[BATCH] ({idx+1}/{len(items)}) Starting {nm} ({mid})"],
+                        })
+                    rig_s = settings.get("rig") if isinstance(settings.get("rig"), dict) else {}
+                    anim_s = settings.get("animate") if isinstance(settings.get("animate"), dict) else {}
+                    cfg = {
+                        **params,
+                        "mode": mode,
+                        "auto_rig": bool(settings.get("auto_rig", False)),
+                        "rig": rig_s,
+                        "auto_animate": bool(settings.get("auto_animate", False)),
+                        "animate": anim_s,
+                    }
+                    _run_generate_job(mid, fld, cfg)
+                    with JOB_LOCK:
+                        st = JOB_STATE["status"]
+                        err = JOB_STATE.get("error")
+                    with BATCH_LOCK:
+                        BATCH_STATE["items"][idx]["status"] = st
+                        BATCH_STATE["items"][idx]["model_id"] = mid
+                        BATCH_STATE["items"][idx]["error"] = err
+                with BATCH_LOCK:
+                    BATCH_STATE["running"] = False
+
+            threading.Thread(target=_run_batch, daemon=True).start()
+            self._send_json({"ok": True, "count": len(items)}, 202)
+            return
+
         if path == "/api/worker/unload":
             if _is_job_running():
                 self._send_json({"error": "Cancel or wait for the active job before unloading GPU."}, 409)
                 return
             WARM_WORKER.unload()
             self._send_json({"ok": True, "worker_warm": False})
+            return
+
+        if path == "/api/stage/export":
+            if _is_job_running():
+                self._send_json({"error": "Another job is already running."}, 409)
+                return
+            raw_items = body.get("items")
+            if not isinstance(raw_items, list) or not raw_items:
+                self._send_json({"error": "Add at least one model to the Stage first."}, 400)
+                return
+            scene_name = str(body.get("name") or "Stage Assembly").strip() or "Stage Assembly"
+            resolved_items: List[Dict[str, Any]] = []
+            first_thumb: Optional[Path] = None
+            for it in raw_items:
+                if not isinstance(it, dict):
+                    continue
+                mid = str(it.get("model_id") or "")
+                res_m = _resolve_model_entry(mid)
+                if not res_m:
+                    continue
+                _f, files, _bi = res_m
+                pref = str(it.get("variant") or "")
+                glb_p = None
+                if pref in ("animated", "rigged", "baked", "raw") and files.get(pref) and files[pref].is_file():
+                    glb_p = files[pref]
+                else:
+                    for k in ("animated", "rigged", "baked", "raw"):
+                        if files.get(k) and files[k].is_file():
+                            glb_p = files[k]
+                            break
+                if not glb_p:
+                    continue
+                if first_thumb is None and files.get("front") and files["front"].is_file():
+                    first_thumb = files["front"]
+                pidx = it.get("parent_index")
+                resolved_items.append({
+                    "model_id": mid,
+                    "name": str(it.get("name") or mid),
+                    "glb_path": str(glb_p),
+                    "world_rest_matrix_gltf": it.get("world_rest_matrix_gltf"),
+                    "parent_index": int(pidx) if isinstance(pidx, int) else None,
+                    "socket_bone": str(it.get("socket_bone") or "").strip() or None,
+                    "clip": str(it.get("clip") or "").strip() or None,
+                    "visible": bool(it.get("visible", True)),
+                })
+            if not resolved_items:
+                self._send_json({"error": "No valid GLB models found in stage list."}, 400)
+                return
+            new_id = f"{_slugify(scene_name)}_{dt.datetime.now().strftime('%Y%m%d_%H%M%S')}"
+            new_folder = STORAGE_DIR / new_id
+            new_folder.mkdir(parents=True, exist_ok=True)
+            if first_thumb and first_thumb.is_file():
+                try:
+                    shutil.copy2(first_thumb, new_folder / "front.png")
+                except Exception:
+                    pass
+            with JOB_LOCK:
+                if JOB_STATE["status"] == "running":
+                    shutil.rmtree(new_folder, ignore_errors=True)
+                    self._send_json({"error": "Another job is already running."}, 409)
+                    return
+                CANCEL_EVENT.clear()
+                JOB_STATE.update({
+                    "status": "running",
+                    "kind": "stage_export",
+                    "stage": "Queued stage export...",
+                    "progress": 10,
+                    "model_id": new_id,
+                    "final_view": None,
+                    "started_at": time.time(),
+                    "finished_at": None,
+                    "error": None,
+                    "logs": [f"[STUDIO] Exporting combined stage: {scene_name} ({len(resolved_items)} items)"],
+                })
+
+            def _run_st() -> None:
+                try:
+                    _set_job(stage=f"Combining {len(resolved_items)} staged models (Blender)...", progress=30)
+                    out_model = new_folder / "model.glb"
+                    res = export_stage_scene(items=resolved_items, out_glb=out_model, on_line=_append_log, on_proc=_set_active_proc)
+                    if CANCEL_EVENT.is_set():
+                        raise _JobCanceledError("Stage export canceled.")
+                    anims = list(res.get("animations") or [])
+                    final_view = "baked"
+                    if anims:
+                        shutil.copy2(out_model, new_folder / "animated.glb")
+                        final_view = "animated"
+                    meta = {
+                        "name": scene_name,
+                        "mode": "stage",
+                        "created_at": dt.datetime.now().isoformat(timespec="seconds"),
+                        "params": {"visual_style": "pbr_clean", "target_faces": int(res.get("triangles", 0))},
+                        "stage": {
+                            "items": [{"name": it.get("name"), "model_id": it.get("model_id"), "parent_index": it.get("parent_index"), "socket_bone": it.get("socket_bone"), "clip": it.get("clip")} for it in resolved_items],
+                            "bones": int(res.get("bones", 0)),
+                            "triangles": int(res.get("triangles", 0)),
+                        },
+                    }
+                    if anims:
+                        meta["animations"] = {"animated": True, "output_glb": str(new_folder / "animated.glb"), "bytes": res.get("bytes", 0), "bones": int(res.get("bones", 0)), "clips": [{"name": a, "source": "stage"} for a in anims]}
+                    (new_folder / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+                    (new_folder / "stage.json").write_text(json.dumps({"scene_name": scene_name, "items": resolved_items}, ensure_ascii=False, indent=2), encoding="utf-8")
+                    _set_job(status="done", stage=f"Exported combined stage ({len(resolved_items)} items)!", progress=100, finished_at=time.time(), model_id=new_id, final_view=final_view, error=None)
+                except _JobCanceledError as e:
+                    _append_log(f"[STUDIO] {e}")
+                    _set_job(status="canceled", stage="Canceled", finished_at=time.time(), error=None)
+                except Exception as e:
+                    if CANCEL_EVENT.is_set():
+                        _set_job(status="canceled", stage="Canceled", finished_at=time.time(), error=None)
+                        return
+                    _append_log(f"[ERROR] {e}")
+                    _set_job(status="error", stage="Failed", finished_at=time.time(), error=str(e))
+
+            threading.Thread(target=_run_st, daemon=True).start()
+            self._send_json({"model_id": new_id, "status": "running"}, 202)
             return
 
         if path == "/api/cancel":

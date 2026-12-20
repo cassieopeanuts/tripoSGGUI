@@ -40,13 +40,14 @@ def _locate_gltfpack() -> Optional[str]:
     return shutil.which("gltfpack")
 
 
-def _prepare_ortho_bleed(img_path: Path, out_path: Path, flip_h: bool = False) -> None:
+def _extract_fg_mask(img_path: Path) -> "tuple[np.ndarray, np.ndarray]":
+    """Return (rgb, fg_mask) using alpha or border-connected white background removal."""
     import cv2
     import numpy as np
     from PIL import Image
 
     rgba = np.asarray(Image.open(img_path).convert("RGBA"))
-    rgb = rgba[:, :, :3]
+    rgb = rgba[:, :, :3].copy()
     alpha = rgba[:, :, 3]
     has_alpha = float((alpha < 250).mean()) >= 0.01
 
@@ -71,6 +72,39 @@ def _prepare_ortho_bleed(img_path: Path, out_path: Path, flip_h: bool = False) -
         fg_eroded = cv2.erode(fg.astype(np.uint8), kernel, iterations=1) > 0
         if fg_eroded.any():
             fg = fg_eroded
+    return rgb, fg
+
+
+def _should_flip_back(front_path: Path, back_path: Path) -> bool:
+    """Detect whether back view is already aligned with front (flip_h=False) or mirrored 180° (flip_h=True)."""
+    import cv2
+    import numpy as np
+
+    _, ffg = _extract_fg_mask(front_path)
+    _, bfg = _extract_fg_mask(back_path)
+    if not ffg.any() or not bfg.any():
+        return True
+
+    def _crop128(mask: "np.ndarray") -> "np.ndarray":
+        ys, xs = np.nonzero(mask)
+        sub = mask[int(ys.min()):int(ys.max()) + 1, int(xs.min()):int(xs.max()) + 1].astype(np.uint8)
+        return cv2.resize(sub, (128, 128), interpolation=cv2.INTER_NEAREST) > 0
+
+    mf = _crop128(ffg)
+    mb = _crop128(bfg)
+    iou_direct = float((mf & mb).sum()) / max(1.0, float((mf | mb).sum()))
+    iou_flip = float((mf & mb[:, ::-1]).sum()) / max(1.0, float((mf | mb[:, ::-1]).sum()))
+    res = not (iou_direct > iou_flip + 0.08)
+    print(f"[BAKE] Back alignment: flip_h={res} (iou_direct={iou_direct:.2f}, iou_flip={iou_flip:.2f})", flush=True)
+    return res
+
+
+def _prepare_ortho_bleed(img_path: Path, out_path: Path, flip_h: bool = False) -> None:
+    import cv2
+    import numpy as np
+    from PIL import Image
+
+    rgb, fg = _extract_fg_mask(img_path)
 
     ys, xs = np.nonzero(fg)
     if len(xs) == 0 or len(ys) == 0:
@@ -98,7 +132,71 @@ def _prepare_ortho_bleed(img_path: Path, out_path: Path, flip_h: bool = False) -
     out_img.save(out_path)
 
 
-def _build_split_atlas(front_bleed: Path, back_bleed: Path, out_atlas: Path, tex_size: int, ps1: bool) -> None:
+def _apply_style_post(atlas: "np.ndarray", style_name: str) -> "np.ndarray":
+    import cv2
+    import numpy as np
+
+    if style_name == "ps1_retro":
+        return np.clip(((atlas >> 3) << 3) + 4, 0, 255).astype(np.uint8)
+    if style_name == "stylized":
+        hsv = cv2.cvtColor(atlas, cv2.COLOR_RGB2HSV).astype(np.float32)
+        hsv[..., 1] = np.clip(hsv[..., 1] * 1.12, 0.0, 255.0)
+        hsv[..., 2] = np.clip((hsv[..., 2] - 128.0) * 1.06 + 132.0, 0.0, 255.0)
+        return cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2RGB)
+    return atlas
+
+
+def _synthesize_auto_pbr(
+    albedo_atlas_path: Path,
+    out_normal_atlas: Optional[Path],
+    out_roughness_atlas: Optional[Path],
+    base_roughness: float = 0.62,
+    generate_normal: bool = True,
+) -> None:
+    """Derive multi-scale tangent-space normal & micro-roughness maps from any albedo atlas."""
+    import cv2
+    import numpy as np
+    from PIL import Image
+
+    rgb = np.asarray(Image.open(albedo_atlas_path).convert("RGB"), dtype=np.uint8)
+    h, w = rgb.shape[:2]
+    gray = (0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]).astype(np.float32) / 255.0
+    smooth = cv2.bilateralFilter(gray, d=5, sigmaColor=0.08, sigmaSpace=3.0)
+
+    if generate_normal and out_normal_atlas is not None:
+        gx3 = cv2.Sobel(smooth, cv2.CV_32F, 1, 0, ksize=3) * 1.8
+        gy3 = cv2.Sobel(smooth, cv2.CV_32F, 0, 1, ksize=3) * 1.8
+        gx7 = cv2.Sobel(smooth, cv2.CV_32F, 1, 0, ksize=7) * 0.14
+        gy7 = cv2.Sobel(smooth, cv2.CV_32F, 0, 1, ksize=7) * 0.14
+        gx = 0.55 * gx3 + 0.45 * gx7
+        gy = 0.55 * gy3 + 0.45 * gy7
+        nz = np.ones_like(gray, dtype=np.float32)
+        vec = np.stack([-gx, gy, nz], axis=2)
+        vec /= np.maximum(1e-5, np.linalg.norm(vec, axis=2, keepdims=True))
+        pad = max(2, int(round(min(h, w) * 0.02)))
+        fade = np.ones((h, w), dtype=np.float32)
+        ramp = np.linspace(0.0, 1.0, pad, dtype=np.float32)
+        fade[:pad, :] = np.minimum(fade[:pad, :], ramp[:, None])
+        fade[-pad:, :] = np.minimum(fade[-pad:, :], ramp[::-1, None])
+        fade[:, :pad] = np.minimum(fade[:, :pad], ramp[None, :])
+        fade[:, -pad:] = np.minimum(fade[:, -pad:], ramp[None, ::-1])
+        flat = np.array([0.0, 0.0, 1.0], dtype=np.float32)
+        vec = flat + (vec - flat) * fade[..., None]
+        n_u8 = _renorm_tangent_normal(np.clip(np.round((vec + 1.0) * 127.5), 0, 255).astype(np.uint8))
+        out_normal_atlas.parent.mkdir(parents=True, exist_ok=True)
+        Image.fromarray(n_u8, mode="RGB").save(out_normal_atlas, format="PNG")
+
+    if out_roughness_atlas is not None:
+        blur_lg = cv2.GaussianBlur(smooth, (0, 0), sigmaX=max(2.0, min(h, w) * 0.02))
+        cavity = np.clip(blur_lg - smooth, -0.35, 0.35)
+        detail = np.abs(gray - smooth)
+        rough = base_roughness + (0.5 - smooth) * 0.24 + cavity * 0.45 + detail * 0.30
+        rough_u8 = np.clip(np.round(np.clip(rough, 0.35, 0.92) * 255.0), 0, 255).astype(np.uint8)
+        out_roughness_atlas.parent.mkdir(parents=True, exist_ok=True)
+        Image.fromarray(np.dstack([rough_u8, rough_u8, rough_u8]), mode="RGB").save(out_roughness_atlas, format="PNG")
+
+
+def _build_split_atlas(front_bleed: Path, back_bleed: Path, out_atlas: Path, tex_size: int, ps1: bool, style_name: str = "") -> None:
     import numpy as np
     from PIL import Image
 
@@ -125,11 +223,199 @@ def _build_split_atlas(front_bleed: Path, back_bleed: Path, out_atlas: Path, tex
     atlas[:top_y0, half:] = atlas[top_y0:top_y0 + 1, half:]
     atlas[top_y0 + full_h:, half:] = atlas[top_y0 + full_h - 1:top_y0 + full_h, half:]
 
-    if ps1:
-        atlas = np.clip(((atlas >> 3) << 3) + 4, 0, 255).astype(np.uint8)
+    eff_style = style_name or ("ps1_retro" if ps1 else "pbr_clean")
+    atlas = _apply_style_post(atlas, eff_style)
 
     out_atlas.parent.mkdir(parents=True, exist_ok=True)
     Image.fromarray(atlas, mode="RGB").save(out_atlas)
+
+
+def _place_quad(atlas: "np.ndarray", arr: "np.ndarray", row_off: int, col_off: int, half: int, pad: int, q_size: int) -> None:
+    y0 = row_off + pad
+    x0 = col_off + pad
+    atlas[y0:y0 + q_size, x0:x0 + q_size] = arr
+    atlas[y0:y0 + q_size, col_off:x0] = arr[:, 0:1]
+    atlas[y0:y0 + q_size, x0 + q_size:col_off + half] = arr[:, -1:]
+    atlas[row_off:y0, col_off:col_off + half] = atlas[y0:y0 + 1, col_off:col_off + half]
+    atlas[y0 + q_size:row_off + half, col_off:col_off + half] = atlas[y0 + q_size - 1:y0 + q_size, col_off:col_off + half]
+
+
+def _build_quad_atlas(
+    front_bleed: Path,
+    back_bleed: Path,
+    left_bleed: Path,
+    right_bleed: Path,
+    out_atlas: Path,
+    tex_size: int,
+    ps1: bool,
+    style_name: str = "",
+) -> None:
+    """Compose a 2x2 F/B/L/R quadrant atlas with edge-clamped gutters (no seam bleed)."""
+    import numpy as np
+    from PIL import Image
+
+    half = tex_size // 2
+    pad = max(2, int(round(tex_size * 0.02)))
+    q_size = max(8, half - 2 * pad)
+
+    def _load(p: Path) -> np.ndarray:
+        return np.asarray(Image.open(p).convert("RGB").resize((q_size, q_size), Image.Resampling.LANCZOS), dtype=np.uint8)
+
+    atlas = np.zeros((tex_size, tex_size, 3), dtype=np.uint8)
+    _place_quad(atlas, _load(front_bleed), 0, 0, half, pad, q_size)        # Top-Left: FRONT
+    _place_quad(atlas, _load(back_bleed), 0, half, half, pad, q_size)      # Top-Right: BACK
+    _place_quad(atlas, _load(left_bleed), half, 0, half, pad, q_size)      # Bottom-Left: LEFT
+    _place_quad(atlas, _load(right_bleed), half, half, half, pad, q_size)  # Bottom-Right: RIGHT
+
+    eff_style = style_name or ("ps1_retro" if ps1 else "pbr_clean")
+    atlas = _apply_style_post(atlas, eff_style)
+
+    out_atlas.parent.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(atlas, mode="RGB").save(out_atlas)
+
+
+def _renorm_tangent_normal(arr: "np.ndarray") -> "np.ndarray":
+    import numpy as np
+
+    v = arr.astype(np.float32) / 127.5 - 1.0
+    norm = np.linalg.norm(v, axis=2, keepdims=True)
+    bad = norm[..., 0] < 1e-4
+    v[bad] = [0.0, 0.0, 1.0]
+    norm[bad] = 1.0
+    v = v / norm
+    return np.clip(np.round((v + 1.0) * 127.5), 0, 255).astype(np.uint8)
+
+
+def _prepare_normal_bleed(normal_path: Path, ref_img_path: Optional[Path], out_path: Path, flip_h: bool = False) -> None:
+    """Crop tangent-space normal map foreground and pad outside with flat (128,128,255)."""
+    import cv2
+    import numpy as np
+    from PIL import Image
+
+    arr = np.asarray(Image.open(normal_path).convert("RGBA"))
+    rgb = arr[..., :3].copy()
+    alpha = arr[..., 3]
+    h, w = rgb.shape[:2]
+
+    fg = None
+    if float((alpha < 250).mean()) >= 0.01:
+        cand = alpha > 15
+        frac = float(cand.mean())
+        if 0.03 <= frac <= 0.96:
+            fg = cand
+    if fg is None:
+        dev = (
+            np.abs(rgb[..., 0].astype(np.int16) - 128)
+            + np.abs(rgb[..., 1].astype(np.int16) - 128)
+            + np.abs(rgb[..., 2].astype(np.int16) - 255)
+        )
+        cand = dev > 18
+        frac = float(cand.mean())
+        if 0.03 <= frac <= 0.96:
+            fg = cand
+    if fg is None and ref_img_path and ref_img_path.is_file():
+        ref_arr = np.asarray(Image.open(ref_img_path).convert("RGBA"))
+        ra = ref_arr[..., 3]
+        if float((ra < 250).mean()) >= 0.01:
+            rfg = ra > 15
+        else:
+            rrgb = ref_arr[..., :3]
+            sat = rrgb.max(axis=2).astype(np.int16) - rrgb.min(axis=2).astype(np.int16)
+            cbg = ((rrgb.min(axis=2) >= 232) & (sat <= 18)).astype(np.uint8)
+            _, lbls = cv2.connectedComponents(cbg, connectivity=4)
+            bl = set(np.unique(lbls[0, :]).tolist()) | set(np.unique(lbls[-1, :]).tolist()) | set(np.unique(lbls[:, 0]).tolist()) | set(np.unique(lbls[:, -1]).tolist())
+            bl.discard(0)
+            rfg = ~np.isin(lbls, list(bl))
+        if rfg.any():
+            fg = cv2.resize(rfg.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST) > 0
+
+    if fg is not None and fg.any():
+        # Filter out small isolated corner watermarks (e.g. Gemini diamond) on flat purple bg
+        n_cc, cc_lbl, cc_stats, _ = cv2.connectedComponentsWithStats(fg.astype(np.uint8), connectivity=8)
+        if n_cc > 2:
+            areas = cc_stats[1:, cv2.CC_STAT_AREA]
+            max_area = int(areas.max())
+            keep_ids = [i + 1 for i, a in enumerate(areas) if a >= max(32, int(max_area * 0.015))]
+            if keep_ids:
+                fg = np.isin(cc_lbl, keep_ids)
+        ys, xs = np.nonzero(fg)
+        x0, x1 = int(xs.min()), int(xs.max()) + 1
+        y0, y1 = int(ys.min()), int(ys.max()) + 1
+        rgb_c = rgb[y0:y1, x0:x1].copy()
+        fg_c = fg[y0:y1, x0:x1]
+        rgb_c[~fg_c] = (128, 128, 255)
+    else:
+        rgb_c = rgb
+
+    if flip_h:
+        rgb_c = rgb_c[:, ::-1, :].copy()
+        rgb_c[..., 0] = 255 - rgb_c[..., 0]
+
+    Image.fromarray(_renorm_tangent_normal(rgb_c), mode="RGB").save(out_path, format="PNG")
+
+
+def _build_normal_atlas(
+    normal_path: Optional[Path],
+    ref_front_path: Path,
+    out_normal_atlas: Path,
+    tex_size: int,
+    use_quad_atlas: bool,
+    normal_mode: str,
+    work_dir: Path,
+    normal_back_path: Optional[Path] = None,
+    ref_back_path: Optional[Path] = None,
+    back_flip_h: bool = True,
+) -> None:
+    """Build lossless non-quantized tangent-space normal atlas matching the color atlas UV layout."""
+    import numpy as np
+    from PIL import Image
+
+    out_normal_atlas.parent.mkdir(parents=True, exist_ok=True)
+    if normal_mode == "uv":
+        src_uv = normal_path or normal_back_path
+        if not src_uv:
+            return
+        img = Image.open(src_uv).convert("RGB")
+        if img.size != (tex_size, tex_size):
+            img = img.resize((tex_size, tex_size), Image.Resampling.LANCZOS)
+        Image.fromarray(_renorm_tangent_normal(np.asarray(img, dtype=np.uint8)), mode="RGB").save(out_normal_atlas, format="PNG")
+        return
+
+    n_front = work_dir / "n_front.png"
+    n_back = work_dir / "n_back.png"
+    if normal_path:
+        _prepare_normal_bleed(normal_path, ref_front_path, n_front, flip_h=False)
+    elif normal_back_path:
+        _prepare_normal_bleed(normal_back_path, ref_back_path or ref_front_path, n_front, flip_h=back_flip_h)
+    else:
+        return
+
+    if normal_back_path:
+        _prepare_normal_bleed(normal_back_path, ref_back_path or ref_front_path, n_back, flip_h=back_flip_h)
+    else:
+        _prepare_normal_bleed(normal_path, ref_front_path, n_back, flip_h=True)
+
+    atlas = np.full((tex_size, tex_size, 3), (128, 128, 255), dtype=np.uint8)
+    half = tex_size // 2
+    if use_quad_atlas:
+        pad = max(2, int(round(tex_size * 0.02)))
+        q_size = max(8, half - 2 * pad)
+        f_arr = _renorm_tangent_normal(np.asarray(Image.open(n_front).convert("RGB").resize((q_size, q_size), Image.Resampling.LANCZOS), dtype=np.uint8))
+        b_arr = _renorm_tangent_normal(np.asarray(Image.open(n_back).convert("RGB").resize((q_size, q_size), Image.Resampling.LANCZOS), dtype=np.uint8))
+        _place_quad(atlas, f_arr, 0, 0, half, pad, q_size)
+        _place_quad(atlas, b_arr, 0, half, half, pad, q_size)
+    else:
+        half_w = max(8, int(round(tex_size * 0.46)))
+        full_h = max(8, int(round(tex_size * 0.96)))
+        left_x0 = int(round(tex_size * 0.02))
+        right_x0 = int(round(tex_size * 0.52))
+        top_y0 = tex_size - (int(round(tex_size * 0.02)) + full_h)
+        f_arr = _renorm_tangent_normal(np.asarray(Image.open(n_front).convert("RGB").resize((half_w, full_h), Image.Resampling.LANCZOS), dtype=np.uint8))
+        b_arr = _renorm_tangent_normal(np.asarray(Image.open(n_back).convert("RGB").resize((half_w, full_h), Image.Resampling.LANCZOS), dtype=np.uint8))
+        atlas[top_y0:top_y0 + full_h, left_x0:left_x0 + half_w] = f_arr
+        atlas[top_y0:top_y0 + full_h, right_x0:right_x0 + half_w] = b_arr
+
+    Image.fromarray(atlas, mode="RGB").save(out_normal_atlas, format="PNG")
 
 
 _BLENDER_BAKE_SCRIPT = r"""
@@ -166,11 +452,24 @@ if abs(yaw) > 1e-5:
     bpy.ops.object.transform_apply(location=False, rotation=True, scale=False)
 
 coords = [obj.matrix_world @ v.co for v in obj.data.vertices]
+xs = [c.x for c in coords]
+ys = [c.y for c in coords]
 zs = [c.z for c in coords]
-curr_h = max(zs) - min(zs)
+span_x0 = max(1e-5, max(xs) - min(xs))
+span_y0 = max(1e-5, max(ys) - min(ys))
+span_z0 = max(1e-5, max(zs) - min(zs))
+scale_mode = str(cfg.get("scale_mode", "height"))
 target_h = float(cfg.get("target_height", 1.75))
-if curr_h > 1e-5 and target_h > 0:
-    s = target_h / curr_h
+snap_grid = max(0.1, float(cfg.get("snap_grid", 2.0)))
+if scale_mode == "longest":
+    ref_span = max(span_x0, span_y0, span_z0)
+    s = target_h / ref_span if ref_span > 1e-5 and target_h > 0 else 1.0
+elif scale_mode == "grid":
+    ref_span = max(span_x0, span_y0)
+    s = snap_grid / ref_span if ref_span > 1e-5 else 1.0
+else:
+    s = target_h / span_z0 if span_z0 > 1e-5 and target_h > 0 else 1.0
+if abs(s - 1.0) > 1e-5:
     obj.scale = (s, s, s)
     bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
 
@@ -179,14 +478,31 @@ xs = [c.x for c in coords]
 ys = [c.y for c in coords]
 zs = [c.z for c in coords]
 pivot_mode = str(cfg.get("pivot", "bottom"))
-obj.location.x -= 0.5 * (min(xs) + max(xs))
-obj.location.y -= 0.5 * (min(ys) + max(ys))
-if pivot_mode == "center":
-    obj.location.z -= 0.5 * (min(zs) + max(zs))
-elif pivot_mode == "handle":
-    obj.location.z -= (min(zs) + 0.15 * (max(zs) - min(zs)))
+sx_p = max(1e-5, max(xs) - min(xs))
+sz_p = max(1e-5, max(zs) - min(zs))
+if pivot_mode == "wrist":
+    if sx_p >= sz_p:
+        lo_band = [c for c in coords if c.x <= min(xs) + 0.25 * sx_p]
+        hi_band = [c for c in coords if c.x >= max(xs) - 0.25 * sx_p]
+        lo_y = (max(c.y for c in lo_band) - min(c.y for c in lo_band)) if lo_band else 0.0
+        hi_y = (max(c.y for c in hi_band) - min(c.y for c in hi_band)) if hi_band else 0.0
+        wrist_x = min(xs) if lo_y >= hi_y else max(xs)
+        obj.location.x -= wrist_x
+        obj.location.y -= 0.5 * (min(ys) + max(ys))
+        obj.location.z -= 0.5 * (min(zs) + max(zs))
+    else:
+        obj.location.x -= 0.5 * (min(xs) + max(xs))
+        obj.location.y -= 0.5 * (min(ys) + max(ys))
+        obj.location.z -= min(zs)
 else:
-    obj.location.z -= min(zs)
+    obj.location.x -= 0.5 * (min(xs) + max(xs))
+    obj.location.y -= 0.5 * (min(ys) + max(ys))
+    if pivot_mode == "center":
+        obj.location.z -= 0.5 * (min(zs) + max(zs))
+    elif pivot_mode == "handle":
+        obj.location.z -= (min(zs) + 0.15 * (max(zs) - min(zs)))
+    else:
+        obj.location.z -= min(zs)
 bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
 
 # Clean duplicate verts & tiny floating dust islands before decimation
@@ -264,7 +580,17 @@ bpy.ops.object.mode_set(mode="OBJECT")
 obj.data.validate(clean_customdata=False)
 
 ps1_mode = bool(cfg.get("ps1", False))
-if ps1_mode:
+style_name = str(cfg.get("style") or ("ps1_retro" if ps1_mode else "pbr_clean"))
+STYLE_CFG = {
+    "pbr_clean":    (False, "Linear",  0.62),
+    "hd_sculpt":    (False, "Linear",  0.55),
+    "stylized":     (False, "Linear",  0.78),
+    "lowpoly_flat": (True,  "Linear",  0.72),
+    "ps1_retro":    (True,  "Closest", 0.88),
+    "pixel_3d":     (True,  "Closest", 0.82),
+}
+flat_shade, tex_interp, base_rough = STYLE_CFG.get(style_name, STYLE_CFG["pbr_clean"])
+if flat_shade:
     bpy.ops.object.shade_flat()
 else:
     bpy.ops.object.shade_smooth()
@@ -282,10 +608,35 @@ span_x = max(1e-5, max_x - min_x)
 span_y = max(1e-5, max_y - min_y)
 span_z = max(1e-5, max_z - min_z)
 uv_mode = str(cfg.get("uv_mode", "front_back"))
+use_quad_atlas = bool(cfg.get("use_quad_atlas", False))
 
 for poly in mesh.polygons:
     anx, any_, anz = abs(poly.normal.x), abs(poly.normal.y), abs(poly.normal.z)
-    if uv_mode == "box":
+    if use_quad_atlas:
+        if uv_mode == "box" and anz > anx and anz > any_:
+            for li in poly.loop_indices:
+                co = mesh.vertices[mesh.loops[li].vertex_index].co
+                u = 0.02 + ((co.x - min_x) / span_x) * 0.46
+                v = 0.52 + ((co.y - min_y) / span_y) * 0.46
+                uv_layer[li].uv = (u, v)
+        elif any_ >= anx:
+            is_back = poly.normal.y > 0.0
+            for li in poly.loop_indices:
+                co = mesh.vertices[mesh.loops[li].vertex_index].co
+                u = (0.52 if is_back else 0.02) + ((co.x - min_x) / span_x) * 0.46
+                v = 0.52 + ((co.z - min_z) / span_z) * 0.46
+                uv_layer[li].uv = (u, v)
+        else:
+            is_left = poly.normal.x > 0.0
+            for li in poly.loop_indices:
+                co = mesh.vertices[mesh.loops[li].vertex_index].co
+                if is_left:
+                    u = 0.02 + ((co.y - min_y) / span_y) * 0.46
+                else:
+                    u = 0.52 + ((max_y - co.y) / span_y) * 0.46
+                v = 0.02 + ((co.z - min_z) / span_z) * 0.46
+                uv_layer[li].uv = (u, v)
+    elif uv_mode == "box":
         if any_ >= anx and any_ >= anz:
             is_back = poly.normal.y > 0.0
             for li in poly.loop_indices:
@@ -317,7 +668,7 @@ final_img = bpy.data.images.load(cfg["final_atlas_path"], check_existing=False)
 final_img.colorspace_settings.name = "sRGB"
 final_img.pack()
 
-mat = bpy.data.materials.new(name="RetroPS1Mat" if ps1_mode else "ProjectedAtlasMat")
+mat = bpy.data.materials.new(name=f"TripoSG_{style_name}")
 mat.use_nodes = True
 mnt = mat.node_tree
 bsdf = mnt.nodes.get("Principled BSDF")
@@ -329,11 +680,40 @@ if bsdf is None:
 
 tex_node = mnt.nodes.new("ShaderNodeTexImage")
 tex_node.image = final_img
-tex_node.interpolation = "Closest" if ps1_mode else "Linear"
+tex_node.interpolation = tex_interp
 tex_node.extension = "EXTEND"
 mnt.links.new(tex_node.outputs["Color"], bsdf.inputs["Base Color"])
-bsdf.inputs["Roughness"].default_value = 0.88 if ps1_mode else 0.65
+bsdf.inputs["Roughness"].default_value = base_rough
 bsdf.inputs["Metallic"].default_value = 0.05
+
+roughness_atlas_path = cfg.get("roughness_atlas_path")
+if roughness_atlas_path and os.path.isfile(roughness_atlas_path):
+    r_img = bpy.data.images.load(roughness_atlas_path, check_existing=False)
+    r_img.colorspace_settings.name = "Non-Color"
+    r_img.pack()
+    r_tex = mnt.nodes.new("ShaderNodeTexImage")
+    r_tex.image = r_img
+    r_tex.interpolation = "Linear"
+    r_tex.extension = "EXTEND"
+    mnt.links.new(r_tex.outputs["Color"], bsdf.inputs["Roughness"])
+    print("[BAKE] Attached auto roughness map.", flush=True)
+
+normal_atlas_path = cfg.get("normal_atlas_path")
+normal_strength = max(0.0, min(2.0, float(cfg.get("normal_strength", 1.0))))
+if normal_atlas_path and os.path.isfile(normal_atlas_path):
+    n_img = bpy.data.images.load(normal_atlas_path, check_existing=False)
+    n_img.colorspace_settings.name = "Non-Color"
+    n_img.pack()
+    n_tex = mnt.nodes.new("ShaderNodeTexImage")
+    n_tex.image = n_img
+    n_tex.interpolation = "Linear"
+    n_tex.extension = "EXTEND"
+    n_map = mnt.nodes.new("ShaderNodeNormalMap")
+    n_map.space = "TANGENT"
+    n_map.inputs["Strength"].default_value = normal_strength
+    mnt.links.new(n_tex.outputs["Color"], n_map.inputs["Color"])
+    mnt.links.new(n_map.outputs["Normal"], bsdf.inputs["Normal"])
+    print(f"[BAKE] Attached tangent-space normal map (strength={normal_strength:.2f}).", flush=True)
 
 obj.data.materials.clear()
 obj.data.materials.append(mat)
@@ -383,14 +763,26 @@ def project_bake(
     front_path: Path | str,
     output_glb: Path | str,
     back_path: Optional[Path | str] = None,
+    left_path: Optional[Path | str] = None,
+    right_path: Optional[Path | str] = None,
+    normal_path: Optional[Path | str] = None,
+    normal_back_path: Optional[Path | str] = None,
+    normal_mode: str = "project",
+    normal_strength: float = 1.0,
+    auto_pbr: bool = False,
+    out_normal_atlas: Optional[Path | str] = None,
+    out_roughness_atlas: Optional[Path | str] = None,
     out_atlas: Optional[Path | str] = None,
     target_faces: int = 8000,
     target_height: float = 1.75,
+    scale_mode: str = "height",
+    snap_grid: float = 2.0,
     tex_size: int = 512,
     uv_mode: str = "front_back",
     pivot: str = "bottom",
     front_axis: str = "-y",
     ps1: bool = False,
+    style: Optional[str] = None,
     optimize: bool = False,
     on_line: Optional[Callable[[str], None]] = None,
     on_proc: Optional[Callable[[Optional[subprocess.Popen[str]]], None]] = None,
@@ -402,23 +794,91 @@ def project_bake(
     in_glb = Path(input_glb).resolve()
     front_p = Path(front_path).resolve()
     back_p = Path(back_path).resolve() if back_path else front_p
+    left_p = Path(left_path).resolve() if left_path else None
+    right_p = Path(right_path).resolve() if right_path else None
+    normal_p = Path(normal_path).resolve() if normal_path else None
+    normal_back_p = Path(normal_back_path).resolve() if normal_back_path else None
     out_glb = Path(output_glb).resolve()
     if not in_glb.is_file():
         raise FileNotFoundError(f"Input GLB not found: {in_glb}")
     if not front_p.is_file():
         raise FileNotFoundError(f"Front image not found: {front_p}")
+    if left_p and not left_p.is_file():
+        raise FileNotFoundError(f"Left image not found: {left_p}")
+    if right_p and not right_p.is_file():
+        raise FileNotFoundError(f"Right image not found: {right_p}")
+    if normal_p and not normal_p.is_file():
+        raise FileNotFoundError(f"Normal map not found: {normal_p}")
+    if normal_back_p and not normal_back_p.is_file():
+        raise FileNotFoundError(f"Back normal map not found: {normal_back_p}")
+
+    use_quad_atlas = bool(left_p or right_p or uv_mode == "quad")
+    style_name = str(style) if style else ("ps1_retro" if ps1 else "pbr_clean")
+    ps1_compat = (style_name == "ps1_retro")
+    base_rough_map = {
+        "pbr_clean": 0.62, "hd_sculpt": 0.55, "stylized": 0.78,
+        "lowpoly_flat": 0.72, "ps1_retro": 0.88, "pixel_3d": 0.82,
+    }
+    base_rough = base_rough_map.get(style_name, 0.62)
 
     out_glb.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="triposg_bake_") as td:
         td_p = Path(td)
         front_bleed = td_p / "front_bleed.png"
         back_bleed = td_p / "back_bleed.png"
+        back_flip_h = _should_flip_back(front_p, back_p) if back_path else False
         _prepare_ortho_bleed(front_p, front_bleed, flip_h=False)
-        _prepare_ortho_bleed(back_p, back_bleed, flip_h=bool(back_path))
+        _prepare_ortho_bleed(back_p, back_bleed, flip_h=back_flip_h)
 
         final_atlas = Path(out_atlas).resolve() if out_atlas else (td_p / "atlas.png")
         final_atlas.parent.mkdir(parents=True, exist_ok=True)
-        _build_split_atlas(front_bleed, back_bleed, final_atlas, int(tex_size), bool(ps1))
+        if use_quad_atlas:
+            left_bleed = td_p / "left_bleed.png"
+            right_bleed = td_p / "right_bleed.png"
+            if left_p and right_p:
+                _prepare_ortho_bleed(left_p, left_bleed, flip_h=False)
+                _prepare_ortho_bleed(right_p, right_bleed, flip_h=False)
+            elif left_p:
+                _prepare_ortho_bleed(left_p, left_bleed, flip_h=False)
+                _prepare_ortho_bleed(left_p, right_bleed, flip_h=True)
+            elif right_p:
+                _prepare_ortho_bleed(right_p, left_bleed, flip_h=True)
+                _prepare_ortho_bleed(right_p, right_bleed, flip_h=False)
+            else:
+                _prepare_ortho_bleed(front_p, left_bleed, flip_h=False)
+                _prepare_ortho_bleed(front_p, right_bleed, flip_h=True)
+            _build_quad_atlas(front_bleed, back_bleed, left_bleed, right_bleed, final_atlas, int(tex_size), ps1_compat, style_name)
+        else:
+            _build_split_atlas(front_bleed, back_bleed, final_atlas, int(tex_size), ps1_compat, style_name)
+
+        normal_atlas_out: Optional[Path] = None
+        roughness_atlas_out: Optional[Path] = None
+        if normal_p or normal_back_p:
+            normal_atlas_out = Path(out_normal_atlas).resolve() if out_normal_atlas else (td_p / "normal_atlas.png")
+            _build_normal_atlas(
+                normal_path=normal_p,
+                ref_front_path=front_p,
+                out_normal_atlas=normal_atlas_out,
+                tex_size=int(tex_size),
+                use_quad_atlas=use_quad_atlas,
+                normal_mode=str(normal_mode),
+                work_dir=td_p,
+                normal_back_path=normal_back_p,
+                ref_back_path=back_p,
+                back_flip_h=back_flip_h,
+            )
+        if auto_pbr:
+            need_auto_n = (normal_p is None and normal_back_p is None)
+            if need_auto_n:
+                normal_atlas_out = Path(out_normal_atlas).resolve() if out_normal_atlas else (td_p / "normal_atlas.png")
+            roughness_atlas_out = Path(out_roughness_atlas).resolve() if out_roughness_atlas else (td_p / "roughness_atlas.png")
+            _synthesize_auto_pbr(
+                albedo_atlas_path=final_atlas,
+                out_normal_atlas=normal_atlas_out if need_auto_n else None,
+                out_roughness_atlas=roughness_atlas_out,
+                base_roughness=base_rough,
+                generate_normal=need_auto_n,
+            )
 
         baked_tmp = (td_p / "baked.glb") if optimize else out_glb
         cfg_file = td_p / "bake_cfg.json"
@@ -428,13 +888,20 @@ def project_bake(
                 "in_glb": str(in_glb),
                 "out_glb": str(baked_tmp),
                 "final_atlas_path": str(final_atlas),
+                "normal_atlas_path": str(normal_atlas_out) if normal_atlas_out else None,
+                "roughness_atlas_path": str(roughness_atlas_out) if roughness_atlas_out else None,
+                "normal_strength": float(normal_strength),
+                "use_quad_atlas": use_quad_atlas,
                 "target_faces": int(target_faces),
                 "target_height": float(target_height),
+                "scale_mode": str(scale_mode),
+                "snap_grid": float(snap_grid),
                 "tex_size": int(tex_size),
                 "uv_mode": str(uv_mode),
                 "pivot": str(pivot),
                 "front_axis": str(front_axis),
-                "ps1": bool(ps1),
+                "ps1": ps1_compat,
+                "style": style_name,
             }),
             encoding="utf-8",
         )
@@ -490,13 +957,25 @@ def main() -> None:
     parser.add_argument("--input", required=True)
     parser.add_argument("--front", required=True)
     parser.add_argument("--back", default=None)
+    parser.add_argument("--left", default=None)
+    parser.add_argument("--right", default=None)
+    parser.add_argument("--normal", default=None)
+    parser.add_argument("--normal-back", default=None)
+    parser.add_argument("--normal-mode", choices=["project", "uv"], default="project")
+    parser.add_argument("--normal-strength", type=float, default=1.0)
+    parser.add_argument("--out-normal-atlas", default=None)
+    parser.add_argument("--out-roughness-atlas", default=None)
+    parser.add_argument("--auto-pbr", action="store_true")
+    parser.add_argument("--style", choices=["pbr_clean", "hd_sculpt", "stylized", "lowpoly_flat", "ps1_retro", "pixel_3d"], default=None)
+    parser.add_argument("--scale-mode", choices=["height", "longest", "grid"], default="height")
+    parser.add_argument("--snap-grid", type=float, default=2.0)
     parser.add_argument("--out", required=True)
     parser.add_argument("--out-atlas", default=None)
     parser.add_argument("--target-faces", type=int, default=8000)
     parser.add_argument("--target-height", type=float, default=1.75)
     parser.add_argument("--tex-size", type=int, default=512)
-    parser.add_argument("--uv-mode", choices=["front_back", "box"], default="front_back")
-    parser.add_argument("--pivot", choices=["bottom", "center", "handle"], default="bottom")
+    parser.add_argument("--uv-mode", choices=["front_back", "quad", "box"], default="front_back")
+    parser.add_argument("--pivot", choices=["bottom", "center", "handle", "wrist"], default="bottom")
     parser.add_argument("--front-axis", choices=["-y", "+y", "-x", "+x"], default="-y")
     parser.add_argument("--ps1", action="store_true")
     parser.add_argument("--optimize", action="store_true")
@@ -507,14 +986,26 @@ def main() -> None:
         front_path=args.front,
         output_glb=args.out,
         back_path=args.back,
+        left_path=args.left,
+        right_path=args.right,
+        normal_path=args.normal,
+        normal_back_path=args.normal_back,
+        normal_mode=args.normal_mode,
+        normal_strength=args.normal_strength,
+        auto_pbr=args.auto_pbr,
+        out_normal_atlas=args.out_normal_atlas,
+        out_roughness_atlas=args.out_roughness_atlas,
         out_atlas=args.out_atlas,
         target_faces=args.target_faces,
         target_height=args.target_height,
+        scale_mode=args.scale_mode,
+        snap_grid=args.snap_grid,
         tex_size=args.tex_size,
         uv_mode=args.uv_mode,
         pivot=args.pivot,
         front_axis=args.front_axis,
         ps1=args.ps1,
+        style=args.style,
         optimize=args.optimize,
         on_line=lambda ln: sys.stdout.write(ln),
     )

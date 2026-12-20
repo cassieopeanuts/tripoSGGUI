@@ -47,6 +47,17 @@ VALID_CLIPS = (
     "Slither",
     "Open",
     "Float_Spin",
+    "Hand_Idle",
+    "Grip_Handle",
+    "Grip_Trigger",
+    "Fist",
+    "Open_Spread",
+    "Point",
+    "Pinch",
+    "Talk",
+    "Nod",
+    "Look_Around",
+    "Open_Wide",
 )
 DEFAULT_CLIPS = ("Idle", "Walk", "Run", "Attack", "Hit", "Death", "Tail_Wag")
 
@@ -188,65 +199,685 @@ has_wings = "LeftWing1" in bone_names and "RightWing1" in bone_names
 has_tail = "Tail1" in bone_names
 has_serpent = "Spine6" in bone_names and not has_biped and not has_quad
 has_lid = "Lid" in bone_names
+has_hand = "Palm" in bone_names and "Index1" in bone_names and "Thumb1" in bone_names
+has_head_bust = "Jaw" in bone_names
 has_root_only = "Root" in bone_names and len(bone_names) == 1
+
+# Compute palm-plane axes so finger curls ALWAYS bend inward toward +Y palm regardless of L/R or H/V orientation
+hand_axes = None
+if has_hand:
+    _pb = tgt_arm.data.bones["Palm"]
+    _p_fwd = (_pb.tail_local - _pb.head_local)
+    _p_fwd = _p_fwd.normalized() if _p_fwd.length > 1e-5 else Vector((1.0, 0.0, 0.0))
+    _idx_b = tgt_arm.data.bones["Index1"]
+    _pnk_b = tgt_arm.data.bones.get("Pinky1") or _idx_b
+    _p_across = (_idx_b.head_local - _pnk_b.head_local)
+    _p_across = _p_across.normalized() if _p_across.length > 1e-5 else Vector((0.0, 0.0, -1.0))
+    _p_in = _p_fwd.cross(_p_across)
+    if _p_in.length < 1e-5:
+        _p_in = Vector((0.0, 1.0, 0.0))
+    else:
+        _p_in.normalize()
+    if _p_in.y < 0.0:
+        _p_in = -_p_in
+    _curl_ax = _p_fwd.cross(_p_in)
+    _curl_ax = _curl_ax.normalized() if _curl_ax.length > 1e-5 else Vector((0.0, 0.0, 1.0))
+    _t1 = tgt_arm.data.bones["Thumb1"]
+    _t3 = tgt_arm.data.bones.get("Thumb3") or _t1
+    _t_dir = (_t3.tail_local - _t1.head_local)
+    _t_dir = _t_dir.normalized() if _t_dir.length > 1e-5 else _p_across
+    _t_curl = _t_dir.cross(_p_in)
+    _t_curl = _t_curl.normalized() if _t_curl.length > 1e-5 else _curl_ax
+    _mid_b = tgt_arm.data.bones.get("Middle1") or _idx_b
+    _to_palm = (_mid_b.head_local - _t1.head_local)
+    _t_opp = _t_dir.cross(_to_palm)
+    _t_opp = _t_opp.normalized() if _t_opp.length > 1e-5 else _p_in
+    hand_axes = {
+        "fwd": _p_fwd,
+        "inward": _p_in,
+        "across": _p_across,
+        "curl": _curl_ax,
+        "thumb_curl": _t_curl,
+        "thumb_oppose": _t_opp,
+    }
+
+# Auto-compute rest-pose arm tuck so A-pose/T-pose arms hang naturally beside the body
+def _compute_arm_tuck(bname):
+    b = tgt_arm.data.bones.get(bname)
+    if b is None:
+        return 0.0
+    d = (b.tail_local - b.head_local)
+    if d.length < 1e-4:
+        return 0.0
+    d.normalize()
+    spread = math.atan2(abs(d.x), max(0.05, -d.z))
+    return max(0.0, min(1.25, spread - 0.16))
+
+
+arm_tuck_l = _compute_arm_tuck("LeftUpperArm")
+arm_tuck_r = _compute_arm_tuck("RightUpperArm")
+
+# Measure actual hip rest height so Death grounds hips accurately regardless of custom hip_offset
+_root_bone_obj = tgt_arm.data.bones.get(root_bone_name)
+hip_rest_z = float((tgt_arm.matrix_world @ _root_bone_obj.head_local).z) if _root_bone_obj else (0.50 * rig_h)
 
 kept_actions = set()
 baked_clips = []
 
 
-def apply_procedural_frame(rots, root_off, frame):
-    # Apply armature-space XYZ Euler deltas (Blender Z-up, front=-Y, left=+X) cleanly independent of bone roll.
+def _smoothstep(x):
+    x = max(0.0, min(1.0, x))
+    return x * x * (3.0 - 2.0 * x)
+
+
+def _lerp(a, b, t):
+    return a + (b - a) * t
+
+
+def _cr_scalar(p0, p1, p2, p3, t):
+    t2 = t * t
+    t3 = t2 * t
+    return 0.5 * (
+        (2.0 * p1)
+        + (-p0 + p2) * t
+        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3
+    )
+
+
+def _mirror_pose_lr(rots, root_vec):
+    # Mirror a biped pose across the sagittal X=0 plane (swap Left/Right bones, negate ry & rz).
+    out = {}
+    for bn, (rx, ry, rz) in rots.items():
+        if bn.startswith("Left"):
+            tgt = "Right" + bn[4:]
+        elif bn.startswith("Right"):
+            tgt = "Left" + bn[5:]
+        else:
+            tgt = bn
+        out[tgt] = (rx, -ry, -rz)
+    return out, Vector((-root_vec.x, root_vec.y, root_vec.z))
+
+
+def _eval_pose_table(keyframes, u, cyclic=True):
+    # Catmull-Rom spline over [(u_i, rots_dict, root_vec), ...] sorted by u_i in [0, 1].
+    n = len(keyframes)
+    if n == 0:
+        return {}, Vector((0.0, 0.0, 0.0))
+    if n == 1:
+        return dict(keyframes[0][1]), keyframes[0][2].copy()
+
+    if cyclic:
+        u = u % 1.0
+        # Find segment [i1, i2] wrapping around 1.0 -> 0.0
+        i1 = n - 1
+        for i in range(n):
+            if keyframes[i][0] <= u:
+                i1 = i
+            else:
+                break
+        i2 = (i1 + 1) % n
+        u1 = keyframes[i1][0]
+        u2 = keyframes[i2][0]
+        span = (u2 - u1) if i2 > i1 else (1.0 - u1 + u2)
+        dist = (u - u1) if u >= u1 else (1.0 - u1 + u)
+        t = 0.0 if span < 1e-6 else max(0.0, min(1.0, dist / span))
+        i0 = (i1 - 1) % n
+        i3 = (i2 + 1) % n
+    else:
+        u = max(keyframes[0][0], min(keyframes[-1][0], u))
+        i1 = 0
+        for i in range(n - 1):
+            if keyframes[i][0] <= u:
+                i1 = i
+            else:
+                break
+        i2 = min(n - 1, i1 + 1)
+        span = keyframes[i2][0] - keyframes[i1][0]
+        t = 0.0 if span < 1e-6 else max(0.0, min(1.0, (u - keyframes[i1][0]) / span))
+        i0 = max(0, i1 - 1)
+        i3 = min(n - 1, i2 + 1)
+
+    r0, v0 = keyframes[i0][1], keyframes[i0][2]
+    r1, v1 = keyframes[i1][1], keyframes[i1][2]
+    r2, v2 = keyframes[i2][1], keyframes[i2][2]
+    r3, v3 = keyframes[i3][1], keyframes[i3][2]
+
+    all_bones = set(r0) | set(r1) | set(r2) | set(r3)
+    zero = (0.0, 0.0, 0.0)
+    rots_out = {}
+    for bn in all_bones:
+        a0 = r0.get(bn, zero)
+        a1 = r1.get(bn, zero)
+        a2 = r2.get(bn, zero)
+        a3 = r3.get(bn, zero)
+        rots_out[bn] = (
+            _cr_scalar(a0[0], a1[0], a2[0], a3[0], t),
+            _cr_scalar(a0[1], a1[1], a2[1], a3[1], t),
+            _cr_scalar(a0[2], a1[2], a2[2], a3[2], t),
+        )
+    root_out = Vector((
+        _cr_scalar(v0.x, v1.x, v2.x, v3.x, t),
+        _cr_scalar(v0.y, v1.y, v2.y, v3.y, t),
+        _cr_scalar(v0.z, v1.z, v2.z, v3.z, t),
+    ))
+    return rots_out, root_out
+
+
+def apply_procedural_frame(rots, root_off, frame, apply_arm_tuck=True, mat_rots=None):
+    # Pre-tuck A-pose/T-pose arms down into neutral vertical posture FIRST, THEN apply sagittal swing
+    # (prevents arm roll across the chest!). Parent-relative deltas stay roll-independent.
     posed_arm_rot = {}
     for b in ordered_tgt:
         r_rest_b = tgt_rest_local[b.name].to_3x3().normalized()
         if b.parent is None:
-            r_inherited = r_rest_b
+            parent_delta = Matrix.Identity(3)
         else:
             r_parent_posed = posed_arm_rot[b.parent.name]
             r_parent_rest = tgt_rest_local[b.parent.name].to_3x3().normalized()
-            r_inherited = (r_parent_posed @ r_parent_rest.inverted() @ r_rest_b).normalized()
+            parent_delta = (r_parent_posed @ r_parent_rest.inverted()).normalized()
 
+        mat_override = mat_rots.get(b.name) if mat_rots else None
         euler_xyz = rots.get(b.name)
+        tuck_ry = 0.0
+        if apply_arm_tuck:
+            if b.name == "LeftUpperArm":
+                tuck_ry = arm_tuck_l
+            elif b.name == "RightUpperArm":
+                tuck_ry = -arm_tuck_r
+
         pb = tgt_arm.pose.bones[b.name]
-        if euler_xyz is not None:
-            r_delta = Euler(euler_xyz, "XYZ").to_matrix().normalized()
-            r_desired = (r_delta @ r_inherited).normalized()
-            r_basis = r_inherited.inverted() @ r_desired
+        if mat_override is not None:
+            r_delta = mat_override.normalized()
+            r_desired = (parent_delta @ r_delta @ r_rest_b).normalized()
+            r_basis = (r_rest_b.inverted() @ r_delta @ r_rest_b).normalized()
+            pb.rotation_quaternion = r_basis.to_quaternion().normalized()
+            posed_arm_rot[b.name] = r_desired
+            pb.keyframe_insert(data_path="rotation_quaternion", frame=frame)
+        elif euler_xyz is not None or abs(tuck_ry) > 1e-5:
+            r_swing = Euler(euler_xyz if euler_xyz is not None else (0.0, 0.0, 0.0), "XYZ").to_matrix().normalized()
+            if abs(tuck_ry) > 1e-5:
+                r_tuck = Euler((0.0, tuck_ry, 0.0), "XYZ").to_matrix().normalized()
+                r_delta = (r_swing @ r_tuck).normalized()
+            else:
+                r_delta = r_swing
+            r_desired = (parent_delta @ r_delta @ r_rest_b).normalized()
+            r_basis = (r_rest_b.inverted() @ r_delta @ r_rest_b).normalized()
             pb.rotation_quaternion = r_basis.to_quaternion().normalized()
             posed_arm_rot[b.name] = r_desired
             pb.keyframe_insert(data_path="rotation_quaternion", frame=frame)
         else:
             pb.rotation_quaternion = (1.0, 0.0, 0.0, 0.0)
-            posed_arm_rot[b.name] = r_inherited
+            posed_arm_rot[b.name] = (parent_delta @ r_rest_b).normalized()
 
         if b.name == root_bone_name and root_off is not None:
-            pb.location = r_inherited.inverted() @ Vector(root_off)
+            pb.location = r_rest_b.inverted() @ Vector(root_off)
             pb.keyframe_insert(data_path="location", frame=frame)
 
 
+# ---- High-craft Catmull-Rom biped keyframe tables ----
+# Verified Blender Z-up right-hand rule (Front=-Y, Back=+Y, Up=+Z, Left=+X):
+#   UpperLeg: -rx swings FORWARD, +rx pushes BACKWARD
+#   LowerLeg (knee): +rx >= 0 ALWAYS (bends shin backward toward +Y)
+#   UpperArm (after pre-tuck): -rx swings FORWARD, +rx swings BACKWARD
+#   LowerArm (elbow): -rx <= 0 ALWAYS (curls forearm forward/up toward -Y)
+#   Spine/Chest/Hips: +rx leans FORWARD (-Y), -rx leans BACKWARD (+Y)
+#   Foot: +rx points toes down (push-off), -rx lifts toes up (heel strike)
+
+_IDLE_KF = [
+    (0.00, {
+        "Hips": (0.02, 0.00, 0.02), "Spine": (0.02, 0.0, 0.0), "Chest": (0.02, 0.0, 0.0), "Head": (-0.03, 0.0, 0.04),
+        "LeftShoulder": (0.0, 0.02, 0.0), "RightShoulder": (0.0, -0.02, 0.0),
+        "LeftUpperArm": (-0.04, 0.0, 0.02), "LeftLowerArm": (-0.32, 0.0, 0.0),
+        "RightUpperArm": (-0.04, 0.0, -0.02), "RightLowerArm": (-0.32, 0.0, 0.0),
+        "LeftUpperLeg": (-0.05, 0.0, 0.02), "LeftLowerLeg": (0.10, 0.0, 0.0), "LeftFoot": (-0.05, 0.0, 0.0),
+        "RightUpperLeg": (-0.05, 0.0, -0.02), "RightLowerLeg": (0.10, 0.0, 0.0), "RightFoot": (-0.05, 0.0, 0.0),
+    }, Vector((0.0, 0.0, -0.008 * rig_h))),
+    (0.28, {
+        "Hips": (0.03, 0.01, -0.02), "Spine": (0.04, 0.0, 0.01), "Chest": (0.055, 0.0, 0.02), "Head": (-0.06, 0.0, -0.03),
+        "LeftShoulder": (0.0, -0.04, 0.0), "RightShoulder": (0.0, 0.04, 0.0),
+        "LeftUpperArm": (-0.07, -0.02, 0.02), "LeftLowerArm": (-0.38, 0.0, 0.0),
+        "RightUpperArm": (-0.07, 0.02, -0.02), "RightLowerArm": (-0.38, 0.0, 0.0),
+        "LeftUpperLeg": (-0.06, 0.0, 0.02), "LeftLowerLeg": (0.12, 0.0, 0.0), "LeftFoot": (-0.06, 0.0, 0.0),
+        "RightUpperLeg": (-0.06, 0.0, -0.02), "RightLowerLeg": (0.12, 0.0, 0.0), "RightFoot": (-0.06, 0.0, 0.0),
+    }, Vector((0.006 * rig_h, 0.0, 0.004 * rig_h))),
+    (0.55, {
+        "Hips": (0.015, 0.0, -0.03), "Spine": (0.015, 0.0, -0.01), "Chest": (0.015, 0.0, -0.02), "Head": (-0.02, 0.0, -0.05),
+        "LeftShoulder": (0.0, 0.03, 0.0), "RightShoulder": (0.0, -0.03, 0.0),
+        "LeftUpperArm": (-0.03, 0.0, 0.02), "LeftLowerArm": (-0.28, 0.0, 0.0),
+        "RightUpperArm": (-0.03, 0.0, -0.02), "RightLowerArm": (-0.28, 0.0, 0.0),
+        "LeftUpperLeg": (-0.04, 0.0, 0.02), "LeftLowerLeg": (0.08, 0.0, 0.0), "LeftFoot": (-0.04, 0.0, 0.0),
+        "RightUpperLeg": (-0.04, 0.0, -0.02), "RightLowerLeg": (0.08, 0.0, 0.0), "RightFoot": (-0.04, 0.0, 0.0),
+    }, Vector((-0.005 * rig_h, 0.0, -0.011 * rig_h))),
+    (0.80, {
+        "Hips": (0.025, -0.01, 0.01), "Spine": (0.035, 0.0, 0.0), "Chest": (0.045, 0.0, 0.01), "Head": (-0.045, 0.0, 0.03),
+        "LeftShoulder": (0.0, -0.03, 0.0), "RightShoulder": (0.0, 0.03, 0.0),
+        "LeftUpperArm": (-0.06, -0.01, 0.02), "LeftLowerArm": (-0.35, 0.0, 0.0),
+        "RightUpperArm": (-0.06, 0.01, -0.02), "RightLowerArm": (-0.35, 0.0, 0.0),
+        "LeftUpperLeg": (-0.055, 0.0, 0.02), "LeftLowerLeg": (0.11, 0.0, 0.0), "LeftFoot": (-0.055, 0.0, 0.0),
+        "RightUpperLeg": (-0.055, 0.0, -0.02), "RightLowerLeg": (0.11, 0.0, 0.0), "RightFoot": (-0.055, 0.0, 0.0),
+    }, Vector((0.0, 0.0, 0.002 * rig_h))),
+]
+
+# Full 8-pose symmetric Walk cycle (Contact -> Down/Recoil -> Passing -> Up/Push + mirror)
+_WALK_HALF = [
+    (0.000, {  # Contact (L heel forward, R push-off behind)
+        "Hips": (0.03, 0.02, 0.09), "Spine": (0.03, 0.0, -0.04), "Chest": (0.03, 0.0, -0.09), "Head": (-0.06, 0.0, 0.04),
+        "LeftShoulder": (0.0, 0.0, -0.04), "RightShoulder": (0.0, 0.0, -0.04),
+        "LeftUpperLeg": (-0.48, 0.0, 0.0), "LeftLowerLeg": (0.08, 0.0, 0.0), "LeftFoot": (-0.20, 0.0, 0.0),
+        "RightUpperLeg": (0.34, 0.0, 0.0), "RightLowerLeg": (0.28, 0.0, 0.0), "RightFoot": (0.28, 0.0, 0.0),
+        "LeftUpperArm": (0.38, 0.0, 0.0), "LeftLowerArm": (-0.26, 0.0, 0.0),
+        "RightUpperArm": (-0.36, 0.0, 0.0), "RightLowerArm": (-0.48, 0.0, 0.0),
+    }, Vector((0.0, 0.0, -0.018 * rig_h))),
+    (0.125, {  # Down / Recoil (LOWEST hip bob, L knee absorbs)
+        "Hips": (0.045, 0.04, 0.06), "Spine": (0.05, 0.0, -0.03), "Chest": (0.04, 0.0, -0.06), "Head": (-0.07, 0.0, 0.03),
+        "LeftUpperLeg": (-0.32, 0.0, 0.0), "LeftLowerLeg": (0.28, 0.0, 0.0), "LeftFoot": (0.04, 0.0, 0.0),
+        "RightUpperLeg": (0.30, 0.0, 0.0), "RightLowerLeg": (0.58, 0.0, 0.0), "RightFoot": (0.20, 0.0, 0.0),
+        "LeftUpperArm": (0.26, 0.0, 0.0), "LeftLowerArm": (-0.22, 0.0, 0.0),
+        "RightUpperArm": (-0.24, 0.0, 0.0), "RightLowerArm": (-0.42, 0.0, 0.0),
+    }, Vector((0.008 * rig_h, 0.0, -0.036 * rig_h))),
+    (0.250, {  # Passing (HIGHEST hip bob, R leg swings forward with high knee clearance)
+        "Hips": (0.025, 0.02, 0.0), "Spine": (0.03, 0.0, 0.0), "Chest": (0.025, 0.0, 0.0), "Head": (-0.045, 0.0, 0.0),
+        "LeftUpperLeg": (-0.04, 0.0, 0.0), "LeftLowerLeg": (0.10, 0.0, 0.0), "LeftFoot": (-0.04, 0.0, 0.0),
+        "RightUpperLeg": (-0.36, 0.0, 0.0), "RightLowerLeg": (0.88, 0.0, 0.0), "RightFoot": (-0.12, 0.0, 0.0),
+        "LeftUpperArm": (-0.04, 0.0, 0.0), "LeftLowerArm": (-0.32, 0.0, 0.0),
+        "RightUpperArm": (0.04, 0.0, 0.0), "RightLowerArm": (-0.30, 0.0, 0.0),
+    }, Vector((0.010 * rig_h, 0.0, 0.012 * rig_h))),
+    (0.375, {  # Up / Push-off (L pushes off, R extends forward)
+        "Hips": (0.035, -0.01, -0.05), "Spine": (0.04, 0.0, 0.02), "Chest": (0.035, 0.0, 0.05), "Head": (-0.06, 0.0, -0.02),
+        "LeftUpperLeg": (0.18, 0.0, 0.0), "LeftLowerLeg": (0.18, 0.0, 0.0), "LeftFoot": (0.24, 0.0, 0.0),
+        "RightUpperLeg": (-0.52, 0.0, 0.0), "RightLowerLeg": (0.30, 0.0, 0.0), "RightFoot": (-0.18, 0.0, 0.0),
+        "LeftUpperArm": (-0.28, 0.0, 0.0), "LeftLowerArm": (-0.44, 0.0, 0.0),
+        "RightUpperArm": (0.28, 0.0, 0.0), "RightLowerArm": (-0.26, 0.0, 0.0),
+    }, Vector((0.004 * rig_h, 0.0, 0.002 * rig_h))),
+]
+_WALK_KF = list(_WALK_HALF) + [
+    (u + 0.5, *_mirror_pose_lr(r, v)) for (u, r, v) in _WALK_HALF
+]
+
+# Full 8-pose symmetric athletic Run cycle (Contact -> Absorption -> Drive -> Flight + mirror)
+_RUN_HALF = [
+    (0.000, {  # Contact (L foot strikes slightly forward, R kicks high behind)
+        "Hips": (0.12, 0.03, 0.14), "Spine": (0.14, 0.0, -0.07), "Chest": (0.11, 0.0, -0.15), "Head": (-0.20, 0.0, 0.08),
+        "LeftShoulder": (0.0, 0.0, -0.06), "RightShoulder": (0.0, 0.0, -0.06),
+        "LeftUpperLeg": (-0.64, 0.0, 0.0), "LeftLowerLeg": (0.32, 0.0, 0.0), "LeftFoot": (-0.18, 0.0, 0.0),
+        "RightUpperLeg": (0.58, 0.0, 0.0), "RightLowerLeg": (1.18, 0.0, 0.0), "RightFoot": (0.32, 0.0, 0.0),
+        "LeftUpperArm": (0.64, 0.0, 0.0), "LeftLowerArm": (-1.08, 0.0, 0.0),
+        "RightUpperArm": (-0.66, 0.0, 0.0), "RightLowerArm": (-1.34, 0.0, 0.0),
+    }, Vector((0.0, 0.0, -0.024 * rig_h))),
+    (0.125, {  # Absorption (LOWEST hip bob, L knee deeply bent absorbing impact)
+        "Hips": (0.15, 0.05, 0.08), "Spine": (0.16, 0.0, -0.04), "Chest": (0.13, 0.0, -0.09), "Head": (-0.22, 0.0, 0.05),
+        "LeftUpperLeg": (-0.42, 0.0, 0.0), "LeftLowerLeg": (0.68, 0.0, 0.0), "LeftFoot": (0.04, 0.0, 0.0),
+        "RightUpperLeg": (0.12, 0.0, 0.0), "RightLowerLeg": (1.35, 0.0, 0.0), "RightFoot": (0.18, 0.0, 0.0),
+        "LeftUpperArm": (0.42, 0.0, 0.0), "LeftLowerArm": (-1.05, 0.0, 0.0),
+        "RightUpperArm": (-0.42, 0.0, 0.0), "RightLowerArm": (-1.28, 0.0, 0.0),
+    }, Vector((0.010 * rig_h, 0.0, -0.058 * rig_h))),
+    (0.250, {  # Drive (L explodes off ground, R drives knee high forward)
+        "Hips": (0.13, 0.01, -0.03), "Spine": (0.14, 0.0, 0.02), "Chest": (0.11, 0.0, 0.04), "Head": (-0.19, 0.0, -0.02),
+        "LeftUpperLeg": (0.28, 0.0, 0.0), "LeftLowerLeg": (0.30, 0.0, 0.0), "LeftFoot": (0.42, 0.0, 0.0),
+        "RightUpperLeg": (-0.82, 0.0, 0.0), "RightLowerLeg": (1.15, 0.0, 0.0), "RightFoot": (-0.10, 0.0, 0.0),
+        "LeftUpperArm": (-0.36, 0.0, 0.0), "LeftLowerArm": (-1.28, 0.0, 0.0),
+        "RightUpperArm": (0.38, 0.0, 0.0), "RightLowerArm": (-1.08, 0.0, 0.0),
+    }, Vector((0.008 * rig_h, 0.0, 0.018 * rig_h))),
+    (0.375, {  # Flight (HIGHEST hip bob, both feet airborne in full stride split)
+        "Hips": (0.11, -0.02, -0.12), "Spine": (0.12, 0.0, 0.06), "Chest": (0.10, 0.0, 0.12), "Head": (-0.18, 0.0, -0.06),
+        "LeftUpperLeg": (0.62, 0.0, 0.0), "LeftLowerLeg": (0.96, 0.0, 0.0), "LeftFoot": (0.38, 0.0, 0.0),
+        "RightUpperLeg": (-0.78, 0.0, 0.0), "RightLowerLeg": (0.58, 0.0, 0.0), "RightFoot": (-0.22, 0.0, 0.0),
+        "LeftUpperArm": (-0.64, 0.0, 0.0), "LeftLowerArm": (-1.35, 0.0, 0.0),
+        "RightUpperArm": (0.62, 0.0, 0.0), "RightLowerArm": (-1.08, 0.0, 0.0),
+    }, Vector((0.0, 0.0, 0.055 * rig_h))),
+]
+_RUN_KF = list(_RUN_HALF) + [
+    (u + 0.5, *_mirror_pose_lr(r, v)) for (u, r, v) in _RUN_HALF
+]
+
+# 6-pose Diagonal Overhead-to-Hip Melee Slash
+_ATTACK_KF = [
+    (0.00, {  # Ready stance
+        "Hips": (0.04, 0.0, 0.0), "Spine": (0.04, 0.0, 0.0), "Chest": (0.04, 0.0, 0.0), "Head": (-0.06, 0.0, 0.0),
+        "RightUpperArm": (-0.18, 0.0, -0.06), "RightLowerArm": (-0.42, 0.0, 0.0),
+        "LeftUpperArm": (-0.20, 0.0, 0.08), "LeftLowerArm": (-0.48, 0.0, 0.0),
+        "LeftUpperLeg": (-0.14, 0.0, 0.04), "LeftLowerLeg": (0.24, 0.0, 0.0), "LeftFoot": (-0.10, 0.0, 0.0),
+        "RightUpperLeg": (0.08, 0.0, -0.04), "RightLowerLeg": (0.18, 0.0, 0.0), "RightFoot": (-0.14, 0.0, 0.0),
+    }, Vector((0.0, 0.0, -0.015 * rig_h))),
+    (0.26, {  # Coiled overhead wind-up
+        "Hips": (-0.04, 0.0, -0.20), "Spine": (-0.10, 0.0, -0.22), "Chest": (-0.14, 0.0, -0.32), "Head": (0.14, 0.0, 0.56),
+        "RightShoulder": (0.0, -0.18, -0.12), "LeftShoulder": (0.0, 0.06, 0.10),
+        "RightUpperArm": (-2.35, -0.25, -0.45), "RightLowerArm": (-0.70, 0.0, 0.0),
+        "LeftUpperArm": (-0.62, 0.0, 0.18), "LeftLowerArm": (-0.82, 0.0, 0.0),
+        "LeftUpperLeg": (0.06, 0.0, 0.06), "LeftLowerLeg": (0.26, 0.0, 0.0), "LeftFoot": (-0.18, 0.0, 0.0),
+        "RightUpperLeg": (-0.26, 0.0, -0.08), "RightLowerLeg": (0.50, 0.0, 0.0), "RightFoot": (-0.18, 0.0, 0.0),
+    }, Vector((0.0, 0.04 * rig_h, -0.040 * rig_h))),
+    (0.40, {  # Peak mid-slash whip & forward lunge
+        "Hips": (0.10, 0.0, 0.18), "Spine": (0.14, 0.0, 0.20), "Chest": (0.16, 0.0, 0.34), "Head": (-0.22, 0.0, -0.52),
+        "RightShoulder": (0.0, 0.12, 0.18), "LeftShoulder": (0.0, -0.08, -0.14),
+        "RightUpperArm": (-0.85, 0.42, 0.55), "RightLowerArm": (-0.25, 0.0, 0.0),
+        "LeftUpperArm": (0.48, 0.0, 0.22), "LeftLowerArm": (-0.52, 0.0, 0.0),
+        "LeftUpperLeg": (-0.58, 0.0, 0.06), "LeftLowerLeg": (0.62, 0.0, 0.0), "LeftFoot": (-0.08, 0.0, 0.0),
+        "RightUpperLeg": (0.36, 0.0, -0.06), "RightLowerLeg": (0.22, 0.0, 0.0), "RightFoot": (-0.24, 0.0, 0.0),
+    }, Vector((0.0, -0.09 * rig_h, -0.055 * rig_h))),
+    (0.54, {  # Low follow-through across left hip
+        "Hips": (0.12, 0.0, 0.26), "Spine": (0.20, 0.0, 0.24), "Chest": (0.22, 0.0, 0.42), "Head": (-0.26, 0.0, -0.62),
+        "RightShoulder": (0.0, 0.16, 0.22), "LeftShoulder": (0.0, -0.06, -0.18),
+        "RightUpperArm": (0.15, 0.55, 0.78), "RightLowerArm": (-0.34, 0.0, 0.0),
+        "LeftUpperArm": (0.58, 0.0, 0.26), "LeftLowerArm": (-0.42, 0.0, 0.0),
+        "LeftUpperLeg": (-0.54, 0.0, 0.06), "LeftLowerLeg": (0.60, 0.0, 0.0), "LeftFoot": (-0.08, 0.0, 0.0),
+        "RightUpperLeg": (0.38, 0.0, -0.06), "RightLowerLeg": (0.20, 0.0, 0.0), "RightFoot": (-0.26, 0.0, 0.0),
+    }, Vector((0.0, -0.10 * rig_h, -0.052 * rig_h))),
+    (0.68, {  # Heavy follow-through settle
+        "Hips": (0.09, 0.0, 0.20), "Spine": (0.14, 0.0, 0.18), "Chest": (0.16, 0.0, 0.30), "Head": (-0.20, 0.0, -0.46),
+        "RightShoulder": (0.0, 0.10, 0.14),
+        "RightUpperArm": (0.08, 0.42, 0.58), "RightLowerArm": (-0.40, 0.0, 0.0),
+        "LeftUpperArm": (0.38, 0.0, 0.18), "LeftLowerArm": (-0.46, 0.0, 0.0),
+        "LeftUpperLeg": (-0.42, 0.0, 0.05), "LeftLowerLeg": (0.48, 0.0, 0.0), "LeftFoot": (-0.08, 0.0, 0.0),
+        "RightUpperLeg": (0.28, 0.0, -0.05), "RightLowerLeg": (0.20, 0.0, 0.0), "RightFoot": (-0.20, 0.0, 0.0),
+    }, Vector((0.0, -0.07 * rig_h, -0.040 * rig_h))),
+    (1.00, {  # Smooth return to ready stance
+        "Hips": (0.04, 0.0, 0.0), "Spine": (0.04, 0.0, 0.0), "Chest": (0.04, 0.0, 0.0), "Head": (-0.06, 0.0, 0.0),
+        "RightUpperArm": (-0.18, 0.0, -0.06), "RightLowerArm": (-0.42, 0.0, 0.0),
+        "LeftUpperArm": (-0.20, 0.0, 0.08), "LeftLowerArm": (-0.48, 0.0, 0.0),
+        "LeftUpperLeg": (-0.14, 0.0, 0.04), "LeftLowerLeg": (0.24, 0.0, 0.0), "LeftFoot": (-0.10, 0.0, 0.0),
+        "RightUpperLeg": (0.08, 0.0, -0.04), "RightLowerLeg": (0.18, 0.0, 0.0), "RightFoot": (-0.14, 0.0, 0.0),
+    }, Vector((0.0, 0.0, -0.015 * rig_h))),
+]
+
+# 6-pose Jump cycle
+_JUMP_KF = [
+    (0.00, {
+        "LeftUpperLeg": (-0.06, 0.0, 0.02), "LeftLowerLeg": (0.12, 0.0, 0.0),
+        "RightUpperLeg": (-0.06, 0.0, -0.02), "RightLowerLeg": (0.12, 0.0, 0.0),
+        "LeftUpperArm": (-0.06, 0.0, 0.04), "LeftLowerArm": (-0.30, 0.0, 0.0),
+        "RightUpperArm": (-0.06, 0.0, -0.04), "RightLowerArm": (-0.30, 0.0, 0.0),
+    }, Vector((0.0, 0.0, -0.01 * rig_h))),
+    (0.22, {  # Anticipation crouch
+        "Hips": (0.12, 0.0, 0.0), "Spine": (0.22, 0.0, 0.0), "Chest": (0.16, 0.0, 0.0), "Head": (-0.28, 0.0, 0.0),
+        "LeftShoulder": (0.0, 0.06, 0.0), "RightShoulder": (0.0, -0.06, 0.0),
+        "LeftUpperLeg": (-0.72, 0.0, 0.04), "LeftLowerLeg": (1.20, 0.0, 0.0), "LeftFoot": (-0.42, 0.0, 0.0),
+        "RightUpperLeg": (-0.72, 0.0, -0.04), "RightLowerLeg": (1.20, 0.0, 0.0), "RightFoot": (-0.42, 0.0, 0.0),
+        "LeftUpperArm": (0.62, 0.0, 0.12), "LeftLowerArm": (-0.38, 0.0, 0.0),
+        "RightUpperArm": (0.62, 0.0, -0.12), "RightLowerArm": (-0.38, 0.0, 0.0),
+    }, Vector((0.0, 0.02 * rig_h, -0.11 * rig_h))),
+    (0.36, {  # Explosive launch
+        "Hips": (-0.06, 0.0, 0.0), "Spine": (-0.06, 0.0, 0.0), "Chest": (-0.04, 0.0, 0.0), "Head": (0.08, 0.0, 0.0),
+        "LeftShoulder": (0.0, -0.14, 0.0), "RightShoulder": (0.0, 0.14, 0.0),
+        "LeftUpperLeg": (-0.12, 0.0, 0.03), "LeftLowerLeg": (0.20, 0.0, 0.0), "LeftFoot": (0.48, 0.0, 0.0),
+        "RightUpperLeg": (0.14, 0.0, -0.03), "RightLowerLeg": (0.36, 0.0, 0.0), "RightFoot": (0.48, 0.0, 0.0),
+        "LeftUpperArm": (-1.55, 0.0, 0.18), "LeftLowerArm": (-0.35, 0.0, 0.0),
+        "RightUpperArm": (-1.55, 0.0, -0.18), "RightLowerArm": (-0.35, 0.0, 0.0),
+    }, Vector((0.0, -0.02 * rig_h, 0.13 * rig_h))),
+    (0.54, {  # Apex mid-air tuck
+        "Hips": (0.08, 0.0, 0.0), "Spine": (0.10, 0.0, 0.0), "Chest": (0.06, 0.0, 0.0), "Head": (-0.14, 0.0, 0.0),
+        "LeftShoulder": (0.0, -0.16, 0.0), "RightShoulder": (0.0, 0.16, 0.0),
+        "LeftUpperLeg": (-0.58, 0.0, 0.06), "LeftLowerLeg": (0.98, 0.0, 0.0), "LeftFoot": (0.34, 0.0, 0.0),
+        "RightUpperLeg": (-0.42, 0.0, -0.06), "RightLowerLeg": (0.92, 0.0, 0.0), "RightFoot": (0.34, 0.0, 0.0),
+        "LeftUpperArm": (-1.85, 0.0, 0.24), "LeftLowerArm": (-0.48, 0.0, 0.0),
+        "RightUpperArm": (-1.85, 0.0, -0.24), "RightLowerArm": (-0.48, 0.0, 0.0),
+    }, Vector((0.0, 0.0, 0.24 * rig_h))),
+    (0.78, {  # Cushioned landing crouch
+        "Hips": (0.14, 0.0, 0.0), "Spine": (0.20, 0.0, 0.0), "Chest": (0.14, 0.0, 0.0), "Head": (-0.24, 0.0, 0.0),
+        "LeftUpperLeg": (-0.68, 0.0, 0.04), "LeftLowerLeg": (1.14, 0.0, 0.0), "LeftFoot": (-0.40, 0.0, 0.0),
+        "RightUpperLeg": (-0.68, 0.0, -0.04), "RightLowerLeg": (1.14, 0.0, 0.0), "RightFoot": (-0.40, 0.0, 0.0),
+        "LeftUpperArm": (0.32, 0.0, 0.14), "LeftLowerArm": (-0.52, 0.0, 0.0),
+        "RightUpperArm": (0.32, 0.0, -0.14), "RightLowerArm": (-0.52, 0.0, 0.0),
+    }, Vector((0.0, 0.01 * rig_h, -0.10 * rig_h))),
+    (1.00, {
+        "LeftUpperLeg": (-0.06, 0.0, 0.02), "LeftLowerLeg": (0.12, 0.0, 0.0),
+        "RightUpperLeg": (-0.06, 0.0, -0.02), "RightLowerLeg": (0.12, 0.0, 0.0),
+        "LeftUpperArm": (-0.06, 0.0, 0.04), "LeftLowerArm": (-0.30, 0.0, 0.0),
+        "RightUpperArm": (-0.06, 0.0, -0.04), "RightLowerArm": (-0.30, 0.0, 0.0),
+    }, Vector((0.0, 0.0, -0.01 * rig_h))),
+]
+
+# 5-pose Sharp Hit Recoil
+_HIT_KF = [
+    (0.00, {
+        "LeftUpperLeg": (-0.05, 0.0, 0.02), "LeftLowerLeg": (0.10, 0.0, 0.0),
+        "RightUpperLeg": (-0.05, 0.0, -0.02), "RightLowerLeg": (0.10, 0.0, 0.0),
+        "LeftUpperArm": (-0.05, 0.0, 0.02), "LeftLowerArm": (-0.30, 0.0, 0.0),
+        "RightUpperArm": (-0.05, 0.0, -0.02), "RightLowerArm": (-0.30, 0.0, 0.0),
+    }, Vector((0.0, 0.0, -0.008 * rig_h))),
+    (0.18, {  # Impact whip back & twisted away
+        "Hips": (-0.12, 0.0, -0.12), "Spine": (-0.26, 0.0, -0.14), "Chest": (-0.36, 0.0, -0.22), "Head": (-0.48, -0.12, 0.28),
+        "RightShoulder": (0.0, 0.14, -0.08), "LeftShoulder": (0.0, -0.10, 0.08),
+        "LeftUpperArm": (-0.72, 0.0, 0.34), "LeftLowerArm": (-0.92, 0.0, 0.0),
+        "RightUpperArm": (-0.56, 0.0, -0.42), "RightLowerArm": (-0.86, 0.0, 0.0),
+        "LeftUpperLeg": (-0.32, 0.0, 0.05), "LeftLowerLeg": (0.56, 0.0, 0.0), "LeftFoot": (-0.18, 0.0, 0.0),
+        "RightUpperLeg": (-0.18, 0.0, -0.05), "RightLowerLeg": (0.38, 0.0, 0.0), "RightFoot": (-0.14, 0.0, 0.0),
+    }, Vector((0.0, 0.08 * rig_h, -0.052 * rig_h))),
+    (0.38, {  # Stagger hold
+        "Hips": (-0.08, 0.0, -0.08), "Spine": (-0.18, 0.0, -0.10), "Chest": (-0.26, 0.0, -0.16), "Head": (-0.24, -0.08, 0.20),
+        "RightShoulder": (0.0, 0.08, -0.04),
+        "LeftUpperArm": (-0.52, 0.0, 0.22), "LeftLowerArm": (-0.76, 0.0, 0.0),
+        "RightUpperArm": (-0.42, 0.0, -0.28), "RightLowerArm": (-0.72, 0.0, 0.0),
+        "LeftUpperLeg": (-0.24, 0.0, 0.04), "LeftLowerLeg": (0.44, 0.0, 0.0),
+        "RightUpperLeg": (-0.14, 0.0, -0.04), "RightLowerLeg": (0.28, 0.0, 0.0),
+    }, Vector((0.0, 0.065 * rig_h, -0.040 * rig_h))),
+    (0.58, {  # Secondary head catch
+        "Hips": (-0.02, 0.0, -0.03), "Spine": (-0.06, 0.0, -0.04), "Chest": (-0.08, 0.0, -0.06), "Head": (0.12, 0.0, 0.06),
+        "LeftUpperArm": (-0.24, 0.0, 0.08), "LeftLowerArm": (-0.48, 0.0, 0.0),
+        "RightUpperArm": (-0.20, 0.0, -0.10), "RightLowerArm": (-0.46, 0.0, 0.0),
+        "LeftUpperLeg": (-0.12, 0.0, 0.03), "LeftLowerLeg": (0.22, 0.0, 0.0),
+        "RightUpperLeg": (-0.08, 0.0, -0.03), "RightLowerLeg": (0.16, 0.0, 0.0),
+    }, Vector((0.0, 0.025 * rig_h, -0.018 * rig_h))),
+    (1.00, {
+        "LeftUpperLeg": (-0.05, 0.0, 0.02), "LeftLowerLeg": (0.10, 0.0, 0.0),
+        "RightUpperLeg": (-0.05, 0.0, -0.02), "RightLowerLeg": (0.10, 0.0, 0.0),
+        "LeftUpperArm": (-0.05, 0.0, 0.02), "LeftLowerArm": (-0.30, 0.0, 0.0),
+        "RightUpperArm": (-0.05, 0.0, -0.02), "RightLowerArm": (-0.30, 0.0, 0.0),
+    }, Vector((0.0, 0.0, -0.008 * rig_h))),
+]
+
+# 6-pose Realistic Death Collapse (uses measured hip_rest_z for exact floor grounding!)
+_death_floor_dz = -(max(0.18 * rig_h, hip_rest_z - 0.09 * rig_h))
+_death_kneel_dz = _death_floor_dz * 0.42
+_DEATH_KF = [
+    (0.00, {  # Standing
+        "LeftUpperArm": (-0.04, 0.0, 0.02), "LeftLowerArm": (-0.28, 0.0, 0.0),
+        "RightUpperArm": (-0.04, 0.0, -0.02), "RightLowerArm": (-0.28, 0.0, 0.0),
+    }, Vector((0.0, 0.0, 0.0))),
+    (0.14, {  # Mortal impact recoil
+        "Hips": (-0.14, 0.02, 0.06), "Spine": (-0.22, 0.0, -0.06), "Chest": (-0.28, 0.0, -0.10), "Head": (-0.42, -0.08, 0.14),
+        "LeftShoulder": (0.0, -0.10, 0.0), "RightShoulder": (0.0, 0.10, 0.0),
+        "LeftUpperArm": (-0.48, 0.0, 0.36), "LeftLowerArm": (-0.65, 0.0, 0.0),
+        "RightUpperArm": (-0.42, 0.0, -0.32), "RightLowerArm": (-0.60, 0.0, 0.0),
+        "LeftUpperLeg": (-0.22, 0.0, 0.04), "LeftLowerLeg": (0.42, 0.0, 0.0),
+        "RightUpperLeg": (-0.14, 0.0, -0.04), "RightLowerLeg": (0.28, 0.0, 0.0),
+    }, Vector((0.0, 0.05 * rig_h, -0.04 * rig_h))),
+    (0.32, {  # Knees buckle sharply into half-kneel
+        "Hips": (-0.24, 0.08, 0.12), "Spine": (0.14, 0.0, 0.06), "Chest": (0.18, 0.0, 0.08), "Head": (-0.30, -0.12, 0.22),
+        "LeftUpperArm": (-0.28, 0.0, 0.28), "LeftLowerArm": (-0.52, 0.0, 0.0),
+        "RightUpperArm": (-0.18, 0.0, -0.26), "RightLowerArm": (-0.48, 0.0, 0.0),
+        "LeftUpperLeg": (-0.95, 0.0, 0.08), "LeftLowerLeg": (1.55, 0.0, 0.0), "LeftFoot": (0.18, 0.0, 0.0),
+        "RightUpperLeg": (-0.60, 0.0, -0.10), "RightLowerLeg": (1.20, 0.0, 0.0), "RightFoot": (0.14, 0.0, 0.0),
+    }, Vector((0.0, 0.09 * rig_h, _death_kneel_dz))),
+    (0.56, {  # Tipping backward-and-sideways, head lags back
+        "Hips": (-0.95, 0.20, 0.16), "Spine": (-0.06, 0.0, 0.04), "Chest": (-0.08, 0.0, 0.04), "Head": (-0.26, -0.18, 0.30),
+        "LeftUpperArm": (-0.08, 0.0, 0.56), "LeftLowerArm": (-0.42, 0.0, 0.0),
+        "RightUpperArm": (0.06, 0.0, -0.48), "RightLowerArm": (-0.38, 0.0, 0.0),
+        "LeftUpperLeg": (-0.62, 0.0, 0.12), "LeftLowerLeg": (1.12, 0.0, 0.0),
+        "RightUpperLeg": (-0.28, 0.0, -0.14), "RightLowerLeg": (0.58, 0.0, 0.0),
+    }, Vector((0.0, 0.20 * rig_h, _death_floor_dz * 0.78))),
+    (0.78, {  # Heavy floor impact onto back/shoulder
+        "Hips": (-1.46, 0.24, 0.20), "Spine": (0.14, 0.0, 0.0), "Chest": (0.16, 0.0, 0.0), "Head": (0.10, -0.28, 0.38),
+        "LeftShoulder": (0.0, 0.12, 0.0), "RightShoulder": (0.0, -0.10, 0.0),
+        "LeftUpperArm": (0.18, -0.22, 0.72), "LeftLowerArm": (-0.38, 0.0, 0.0),
+        "RightUpperArm": (0.24, 0.28, -0.62), "RightLowerArm": (-0.48, 0.0, 0.0),
+        "LeftUpperLeg": (-0.34, 0.0, 0.14), "LeftLowerLeg": (0.75, 0.0, 0.0),
+        "RightUpperLeg": (-0.06, 0.0, -0.18), "RightLowerLeg": (0.18, 0.0, 0.0),
+    }, Vector((0.0, 0.26 * rig_h, _death_floor_dz))),
+    (0.88, {  # Subtle impact bounce
+        "Hips": (-1.38, 0.23, 0.20), "Spine": (0.10, 0.0, 0.0), "Chest": (0.12, 0.0, 0.0), "Head": (0.18, -0.26, 0.36),
+        "LeftUpperArm": (0.12, -0.22, 0.68), "LeftLowerArm": (-0.34, 0.0, 0.0),
+        "RightUpperArm": (0.18, 0.28, -0.58), "RightLowerArm": (-0.44, 0.0, 0.0),
+        "LeftUpperLeg": (-0.30, 0.0, 0.14), "LeftLowerLeg": (0.82, 0.0, 0.0),
+        "RightUpperLeg": (-0.05, 0.0, -0.18), "RightLowerLeg": (0.22, 0.0, 0.0),
+    }, Vector((0.0, 0.26 * rig_h, _death_floor_dz + 0.022 * rig_h))),
+    (1.00, {  # Settled stillness
+        "Hips": (-1.46, 0.24, 0.20), "Spine": (0.14, 0.0, 0.0), "Chest": (0.16, 0.0, 0.0), "Head": (0.10, -0.28, 0.38),
+        "LeftShoulder": (0.0, 0.12, 0.0), "RightShoulder": (0.0, -0.10, 0.0),
+        "LeftUpperArm": (0.18, -0.22, 0.72), "LeftLowerArm": (-0.38, 0.0, 0.0),
+        "RightUpperArm": (0.24, 0.28, -0.62), "RightLowerArm": (-0.48, 0.0, 0.0),
+        "LeftUpperLeg": (-0.34, 0.0, 0.14), "LeftLowerLeg": (0.75, 0.0, 0.0),
+        "RightUpperLeg": (-0.06, 0.0, -0.18), "RightLowerLeg": (0.18, 0.0, 0.0),
+    }, Vector((0.0, 0.26 * rig_h, _death_floor_dz))),
+]
+
+
+def _hand_pose_mats(curls, thumb_opp=0.0, spread=0.0, wrist_flex=0.0):
+    # curls: { "Index": (c1, c2, c3), "Middle": ..., "Ring": ..., "Pinky": ..., "Thumb": (c1, c2, c3) }
+    mats = {}
+    if not hand_axes:
+        return mats
+    c_ax = hand_axes["curl"]
+    in_ax = hand_axes["inward"]
+    tc_ax = hand_axes["thumb_curl"]
+    to_ax = hand_axes["thumb_oppose"]
+    if abs(wrist_flex) > 1e-5:
+        mats["Wrist"] = Matrix.Rotation(wrist_flex, 3, c_ax)
+    splay_map = {"Index": 1.0, "Middle": 0.25, "Ring": -0.35, "Pinky": -1.0}
+    for fname in ("Index", "Middle", "Ring", "Pinky"):
+        vals = curls.get(fname, (0.0, 0.0, 0.0))
+        for si in range(3):
+            bn = f"{fname}{si + 1}"
+            if bn in bone_names:
+                r = Matrix.Rotation(vals[si], 3, c_ax)
+                if si == 0 and abs(spread) > 1e-5:
+                    r = Matrix.Rotation(spread * splay_map[fname], 3, in_ax) @ r
+                mats[bn] = r
+    tv = curls.get("Thumb", (0.0, 0.0, 0.0))
+    if "Thumb1" in bone_names:
+        mats["Thumb1"] = Matrix.Rotation(thumb_opp, 3, to_ax) @ Matrix.Rotation(tv[0], 3, tc_ax)
+    if "Thumb2" in bone_names:
+        mats["Thumb2"] = Matrix.Rotation(tv[1], 3, tc_ax)
+    if "Thumb3" in bone_names:
+        mats["Thumb3"] = Matrix.Rotation(tv[2], 3, tc_ax)
+    return mats
+
+
 def clip_pose(name, u):
-    # Return (rots_dict, root_offset_arm_xyz) for normalized phase u in [0, 1].
+    # Return (rots_dict, root_offset_arm_xyz, mat_rots_dict) for normalized phase u in [0, 1].
     w = u * 2.0 * math.pi
     s = math.sin(w)
     c = math.cos(w)
     rots = {}
+    mat_rots = None
     root = Vector((0.0, 0.0, 0.0))
 
-    if name == "Idle":
-        br = s
-        if "Spine" in bone_names:
-            rots["Spine"] = (br * 0.025, 0.0, 0.0)
-        if "Chest" in bone_names:
-            rots["Chest"] = (br * 0.035, 0.0, 0.0)
-        if "Head" in bone_names:
-            rots["Head"] = (-br * 0.025, 0.0, math.sin(w * 0.5) * 0.04)
-        if has_arms:
-            rots["LeftUpperArm"] = (0.02, -0.05 - br * 0.03, 0.0)
-            rots["RightUpperArm"] = (0.02, 0.05 + br * 0.03, 0.0)
+    if name == "Hand_Idle" and has_hand:
+        br = 0.5 + 0.5 * s
+        c_base = 0.16 + 0.10 * br
+        mat_rots = _hand_pose_mats({
+            "Index": (c_base * 0.85, c_base * 1.0, c_base * 0.7),
+            "Middle": (c_base * 1.0, c_base * 1.1, c_base * 0.8),
+            "Ring": (c_base * 1.15, c_base * 1.2, c_base * 0.85),
+            "Pinky": (c_base * 1.25, c_base * 1.3, c_base * 0.9),
+            "Thumb": (0.14 + 0.06 * br, 0.18 + 0.06 * br, 0.10),
+        }, thumb_opp=0.18, wrist_flex=math.sin(w) * 0.05)
+        root.z = math.sin(w) * 0.018 * rig_h
+
+    elif name == "Grip_Handle" and has_hand:
+        p = _smoothstep(min(1.0, u / 0.35)) if u < 0.75 else _smoothstep((1.0 - u) / 0.25)
+        # Hold cylindrical handle grip solidly across middle of clip
+        k = p if u < 0.35 else (1.0 if u < 0.75 else p)
+        mat_rots = _hand_pose_mats({
+            "Index": (0.90 * k, 0.96 * k, 0.64 * k),
+            "Middle": (0.94 * k, 1.00 * k, 0.68 * k),
+            "Ring": (0.98 * k, 1.02 * k, 0.70 * k),
+            "Pinky": (1.00 * k, 1.04 * k, 0.72 * k),
+            "Thumb": (0.30 * k, 0.40 * k, 0.26 * k),
+        }, thumb_opp=0.48 * k, wrist_flex=-0.05 * k)
+
+    elif name == "Grip_Trigger" and has_hand:
+        trig = math.sin(u * math.pi)
+        trig_pull = _smoothstep(max(0.0, (trig - 0.15) / 0.85))
+        mat_rots = _hand_pose_mats({
+            "Index": (0.30 + 0.44 * trig_pull, 0.40 + 0.50 * trig_pull, 0.20 + 0.32 * trig_pull),
+            "Middle": (1.00, 1.05, 0.72),
+            "Ring": (1.04, 1.08, 0.76),
+            "Pinky": (1.08, 1.10, 0.78),
+            "Thumb": (0.26, 0.32, 0.20),
+        }, thumb_opp=0.44, wrist_flex=-0.04 * trig_pull)
+
+    elif name == "Fist" and has_hand:
+        k = _smoothstep(min(1.0, u / 0.32)) if u < 0.72 else _smoothstep((1.0 - u) / 0.28)
+        mat_rots = _hand_pose_mats({
+            "Index": (1.10 * k, 1.18 * k, 0.78 * k),
+            "Middle": (1.14 * k, 1.22 * k, 0.82 * k),
+            "Ring": (1.16 * k, 1.22 * k, 0.82 * k),
+            "Pinky": (1.12 * k, 1.18 * k, 0.76 * k),
+            "Thumb": (0.36 * k, 0.46 * k, 0.34 * k),
+        }, thumb_opp=0.56 * k, wrist_flex=-0.06 * k)
+
+    elif name == "Open_Spread" and has_hand:
+        k = math.sin(u * math.pi)
+        mat_rots = _hand_pose_mats({
+            "Index": (-0.12 * k, -0.06 * k, 0.0),
+            "Middle": (-0.10 * k, -0.05 * k, 0.0),
+            "Ring": (-0.10 * k, -0.05 * k, 0.0),
+            "Pinky": (-0.12 * k, -0.06 * k, 0.0),
+            "Thumb": (-0.18 * k, -0.10 * k, 0.0),
+        }, thumb_opp=-0.16 * k, spread=0.22 * k, wrist_flex=0.06 * k)
+
+    elif name == "Point" and has_hand:
+        k = _smoothstep(min(1.0, u / 0.30)) if u < 0.74 else _smoothstep((1.0 - u) / 0.26)
+        mat_rots = _hand_pose_mats({
+            "Index": (-0.04 * k, -0.02 * k, 0.0),
+            "Middle": (1.10 * k, 1.18 * k, 0.78 * k),
+            "Ring": (1.14 * k, 1.20 * k, 0.80 * k),
+            "Pinky": (1.14 * k, 1.18 * k, 0.78 * k),
+            "Thumb": (0.34 * k, 0.42 * k, 0.28 * k),
+        }, thumb_opp=0.50 * k, wrist_flex=0.03 * k)
+
+    elif name == "Pinch" and has_hand:
+        k = _smoothstep(min(1.0, u / 0.32)) if u < 0.74 else _smoothstep((1.0 - u) / 0.26)
+        mat_rots = _hand_pose_mats({
+            "Index": (0.76 * k, 0.74 * k, 0.42 * k),
+            "Middle": (0.38 * k, 0.40 * k, 0.24 * k),
+            "Ring": (0.42 * k, 0.44 * k, 0.26 * k),
+            "Pinky": (0.46 * k, 0.46 * k, 0.28 * k),
+            "Thumb": (0.40 * k, 0.46 * k, 0.30 * k),
+        }, thumb_opp=0.68 * k)
+
+    elif name == "Talk" and has_head_bust:
+        syl = max(0.0, math.sin(u * 2.0 * math.pi * 3.0) * 0.65 + math.sin(u * 2.0 * math.pi * 5.0) * 0.35)
+        rots["Jaw"] = (0.04 + syl * 0.30, 0.0, 0.0)
+        rots["Head"] = (math.sin(w * 2.0) * 0.05, math.sin(w) * 0.04, math.sin(w) * 0.08)
+        for en in ("LeftEye", "RightEye"):
+            if en in bone_names:
+                rots[en] = (0.0, 0.0, math.sin(w) * 0.08)
+
+    elif name == "Nod" and has_head_bust:
+        nd = math.sin(u * 2.0 * math.pi * 2.0)
+        rots["Neck"] = (nd * 0.08, 0.0, 0.0)
+        rots["Head"] = (nd * 0.20, 0.0, 0.0)
+
+    elif name == "Look_Around" and has_head_bust:
+        sc = math.sin(w)
+        rots["Head"] = (math.sin(w * 2.0) * 0.08, 0.0, sc * 0.42)
+        for en in ("LeftEye", "RightEye"):
+            if en in bone_names:
+                rots[en] = (0.0, 0.0, sc * 0.18)
+
+    elif name == "Open_Wide" and has_head_bust:
+        k = math.sin(u * math.pi)
+        rots["Jaw"] = (k * 0.58, 0.0, 0.0)
+        rots["Head"] = (-k * 0.18, 0.0, 0.0)
+
+    elif name == "Idle":
+        if has_biped:
+            rots, root = _eval_pose_table(_IDLE_KF, u, cyclic=True)
+        else:
+            if "Spine" in bone_names:
+                rots["Spine"] = (0.025 * s, 0.0, 0.0)
+            if "Chest" in bone_names:
+                rots["Chest"] = (0.035 * s, 0.0, 0.0)
+            if "Head" in bone_names:
+                rots["Head"] = (-0.025 * s, 0.0, math.sin(w * 0.5) * 0.04)
+            root.z = (s * 0.04 if has_root_only else s * 0.008) * rig_h
         if has_wings:
             for i in range(1, 4):
-                rots[f"LeftWing{i}"] = (0.0, br * (0.08 - 0.015 * i), 0.0)
-                rots[f"RightWing{i}"] = (0.0, -br * (0.08 - 0.015 * i), 0.0)
+                rots[f"LeftWing{i}"] = (0.0, s * (0.08 - 0.015 * i), 0.0)
+                rots[f"RightWing{i}"] = (0.0, -s * (0.08 - 0.015 * i), 0.0)
         if has_tail:
             for i in range(1, 5):
                 if f"Tail{i}" in bone_names:
@@ -254,23 +885,19 @@ def clip_pose(name, u):
         if has_serpent:
             for i in range(1, 11):
                 rots[f"Spine{i}"] = (0.0, math.sin(w - i * 0.45) * 0.06, 0.0)
-        if has_root_only:
-            root.z = br * 0.04 * rig_h
-        else:
-            root.z = br * 0.008 * rig_h
 
     elif name == "Walk":
         if has_quad:
             rots["Hips"] = (math.sin(w * 2) * 0.03, 0.0, s * 0.05)
             rots["Chest"] = (-math.sin(w * 2) * 0.02, 0.0, -s * 0.05)
-            rots["FrontLeftLeg1"] = (s * 0.42, 0.0, 0.0)
-            rots["FrontLeftLeg2"] = (-max(0.0, -c) * 0.48, 0.0, 0.0)
-            rots["BackRightLeg1"] = (s * 0.42, 0.0, 0.0)
-            rots["BackRightLeg2"] = (-max(0.0, -c) * 0.48, 0.0, 0.0)
-            rots["FrontRightLeg1"] = (-s * 0.42, 0.0, 0.0)
-            rots["FrontRightLeg2"] = (-max(0.0, c) * 0.48, 0.0, 0.0)
-            rots["BackLeftLeg1"] = (-s * 0.42, 0.0, 0.0)
-            rots["BackLeftLeg2"] = (-max(0.0, c) * 0.48, 0.0, 0.0)
+            rots["FrontLeftLeg1"] = (-s * 0.42, 0.0, 0.0)
+            rots["FrontLeftLeg2"] = (max(0.0, c) * 0.48, 0.0, 0.0)
+            rots["BackRightLeg1"] = (-s * 0.42, 0.0, 0.0)
+            rots["BackRightLeg2"] = (max(0.0, c) * 0.48, 0.0, 0.0)
+            rots["FrontRightLeg1"] = (s * 0.42, 0.0, 0.0)
+            rots["FrontRightLeg2"] = (max(0.0, -c) * 0.48, 0.0, 0.0)
+            rots["BackLeftLeg1"] = (s * 0.42, 0.0, 0.0)
+            rots["BackLeftLeg2"] = (max(0.0, -c) * 0.48, 0.0, 0.0)
             for i in range(1, 5):
                 if f"Tail{i}" in bone_names:
                     rots[f"Tail{i}"] = (math.sin(w - i * 0.5) * 0.08, 0.0, math.cos(w - i * 0.5) * 0.16)
@@ -289,147 +916,79 @@ def clip_pose(name, u):
             for i in range(1, 11):
                 rots[f"Spine{i}"] = (math.sin(w - i * 0.5) * 0.06, 0.0, math.sin(w - i * 0.55) * 0.24)
         elif has_biped:
-            rots["Hips"] = (-0.04, c * 0.03, s * 0.08)
-            if "Spine" in bone_names:
-                rots["Spine"] = (-0.03, 0.0, -s * 0.06)
-            if "Chest" in bone_names:
-                rots["Chest"] = (-0.02, 0.0, -s * 0.08)
-            if "Head" in bone_names:
-                rots["Head"] = (0.05, 0.0, s * 0.08)
-            rots["LeftUpperLeg"] = (s * 0.48, 0.0, 0.0)
-            rots["LeftLowerLeg"] = (-max(0.0, -c) * 0.58, 0.0, 0.0)
-            rots["RightUpperLeg"] = (-s * 0.48, 0.0, 0.0)
-            rots["RightLowerLeg"] = (-max(0.0, c) * 0.58, 0.0, 0.0)
-            if has_arms:
-                rots["LeftUpperArm"] = (-s * 0.40, -0.06, 0.0)
-                rots["LeftLowerArm"] = (max(0.0, -s) * 0.35, 0.0, 0.0)
-                rots["RightUpperArm"] = (s * 0.40, 0.06, 0.0)
-                rots["RightLowerArm"] = (max(0.0, s) * 0.35, 0.0, 0.0)
+            rots, root = _eval_pose_table(_WALK_KF, u, cyclic=True)
             if has_tail:
                 for i in range(1, 5):
                     if f"Tail{i}" in bone_names:
                         rots[f"Tail{i}"] = (math.sin(w - i * 0.6) * 0.10, 0.0, math.cos(w - i * 0.5) * 0.20)
-            root.z = abs(s) * 0.025 * rig_h
 
     elif name == "Run":
         if has_quad:
             rots["Hips"] = (s * 0.18, 0.0, 0.0)
             rots["Chest"] = (-s * 0.18, 0.0, 0.0)
-            rots["FrontLeftLeg1"] = (s * 0.72, 0.0, 0.0)
-            rots["FrontRightLeg1"] = (math.sin(w + 0.45) * 0.72, 0.0, 0.0)
-            rots["BackLeftLeg1"] = (-s * 0.72, 0.0, 0.0)
-            rots["BackRightLeg1"] = (-math.sin(w + 0.45) * 0.72, 0.0, 0.0)
+            rots["FrontLeftLeg1"] = (-s * 0.72, 0.0, 0.0)
+            rots["FrontLeftLeg2"] = (max(0.0, c) * 0.75 + 0.10, 0.0, 0.0)
+            rots["FrontRightLeg1"] = (-math.sin(w + 0.45) * 0.72, 0.0, 0.0)
+            rots["FrontRightLeg2"] = (max(0.0, math.cos(w + 0.45)) * 0.75 + 0.10, 0.0, 0.0)
+            rots["BackLeftLeg1"] = (s * 0.72, 0.0, 0.0)
+            rots["BackLeftLeg2"] = (max(0.0, -c) * 0.75 + 0.10, 0.0, 0.0)
+            rots["BackRightLeg1"] = (math.sin(w + 0.45) * 0.72, 0.0, 0.0)
+            rots["BackRightLeg2"] = (max(0.0, -math.cos(w + 0.45)) * 0.75 + 0.10, 0.0, 0.0)
             root.z = abs(c) * 0.05 * rig_h
         elif has_biped:
-            rots["Hips"] = (-0.14, c * 0.05, s * 0.12)
-            if "Spine" in bone_names:
-                rots["Spine"] = (-0.08, 0.0, -s * 0.10)
-            if "Chest" in bone_names:
-                rots["Chest"] = (-0.06, 0.0, -s * 0.12)
-            if "Head" in bone_names:
-                rots["Head"] = (0.18, 0.0, s * 0.10)
-            rots["LeftUpperLeg"] = (s * 0.85, 0.0, 0.0)
-            rots["LeftLowerLeg"] = (-max(0.0, -c) * 0.95, 0.0, 0.0)
-            rots["RightUpperLeg"] = (-s * 0.85, 0.0, 0.0)
-            rots["RightLowerLeg"] = (-max(0.0, c) * 0.95, 0.0, 0.0)
-            if has_arms:
-                rots["LeftUpperArm"] = (-s * 0.78, -0.10, 0.0)
-                rots["LeftLowerArm"] = (0.55 + max(0.0, -s) * 0.35, 0.0, 0.0)
-                rots["RightUpperArm"] = (s * 0.78, 0.10, 0.0)
-                rots["RightLowerArm"] = (0.55 + max(0.0, s) * 0.35, 0.0, 0.0)
+            rots, root = _eval_pose_table(_RUN_KF, u, cyclic=True)
             if has_tail:
                 for i in range(1, 5):
                     if f"Tail{i}" in bone_names:
                         rots[f"Tail{i}"] = (0.15 + math.sin(w - i * 0.5) * 0.12, 0.0, math.cos(w - i * 0.45) * 0.22)
-            root.z = abs(s) * 0.055 * rig_h
         elif has_serpent:
             for i in range(1, 11):
                 rots[f"Spine{i}"] = (0.0, 0.0, math.sin(w - i * 0.55) * 0.38)
 
     elif name == "Attack":
-        # 0..0.35 wind-up, 0.35..0.60 strike, 0.60..1.0 recover
-        if u < 0.35:
-            p = u / 0.35
-            swing = -p
-        elif u < 0.60:
-            p = (u - 0.35) / 0.25
-            swing = -1.0 + 2.2 * p
-        else:
-            p = (u - 0.60) / 0.40
-            swing = 1.2 * (1.0 - p)
-        if "Spine" in bone_names:
-            rots["Spine"] = (-swing * 0.14, 0.0, -swing * 0.22)
-        if "Chest" in bone_names:
-            rots["Chest"] = (-swing * 0.18, 0.0, -swing * 0.28)
-        if "Head" in bone_names:
-            rots["Head"] = (swing * 0.15, 0.0, swing * 0.18)
-        if has_arms:
-            rots["RightUpperArm"] = (1.15 * swing + 0.35, 0.35, -0.35 * swing)
-            rots["RightLowerArm"] = (0.45 * max(0.0, 1.0 - abs(swing)) + 0.15, 0.0, 0.0)
-            rots["LeftUpperArm"] = (-0.28 * swing, -0.15, 0.0)
+        if has_biped or has_arms:
+            rots, root = _eval_pose_table(_ATTACK_KF, u, cyclic=False)
         elif has_wings:
+            swing_z = -math.sin(u * math.pi * 2.0)
             for i in range(1, 4):
-                rots[f"LeftWing{i}"] = (0.0, -swing * 0.35, 0.0)
-                rots[f"RightWing{i}"] = (0.0, swing * 0.35, 0.0)
+                rots[f"LeftWing{i}"] = (0.0, -swing_z * 0.35, 0.0)
+                rots[f"RightWing{i}"] = (0.0, swing_z * 0.35, 0.0)
         elif has_serpent:
+            swing_z = math.sin(u * math.pi)
             for i in range(1, 6):
-                rots[f"Spine{i}"] = (-swing * 0.18, 0.0, 0.0)
-        root.y = -max(0.0, swing) * 0.06 * rig_h
+                rots[f"Spine{i}"] = (swing_z * 0.22, 0.0, 0.0)
+            root.y = -swing_z * 0.08 * rig_h
 
     elif name == "Jump":
-        if u < 0.25:
-            t = u / 0.25
-            crouch = math.sin(t * math.pi * 0.5)
-            root.z = -crouch * 0.09 * rig_h
-            leg_b = crouch * 0.65
-            arm_r = -crouch * 0.35
-        elif u < 0.78:
-            t = (u - 0.25) / 0.53
-            arc = math.sin(t * math.pi)
-            root.z = arc * 0.22 * rig_h
-            leg_b = -0.20 * arc
-            arm_r = 0.85 * arc
-        else:
-            t = (u - 0.78) / 0.22
-            land = math.sin((1.0 - t) * math.pi * 0.5)
-            root.z = -land * 0.07 * rig_h
-            leg_b = land * 0.50
-            arm_r = 0.15 * land
         if has_biped:
-            rots["LeftUpperLeg"] = (leg_b, 0.0, 0.0)
-            rots["RightUpperLeg"] = (leg_b, 0.0, 0.0)
-            rots["LeftLowerLeg"] = (-max(0.0, leg_b) * 1.15, 0.0, 0.0)
-            rots["RightLowerLeg"] = (-max(0.0, leg_b) * 1.15, 0.0, 0.0)
-        if has_arms:
-            rots["LeftUpperArm"] = (arm_r, -0.18 * max(0.0, arm_r), 0.0)
-            rots["RightUpperArm"] = (arm_r, 0.18 * max(0.0, arm_r), 0.0)
+            rots, root = _eval_pose_table(_JUMP_KF, u, cyclic=False)
+        elif has_quad:
+            arc = math.sin(u * math.pi)
+            root.z = arc * 0.20 * rig_h
+            rots["Hips"] = (-arc * 0.18, 0.0, 0.0)
+            rots["FrontLeftLeg1"] = (-0.55 * arc, 0.0, 0.0)
+            rots["FrontRightLeg1"] = (-0.55 * arc, 0.0, 0.0)
+            rots["BackLeftLeg1"] = (0.55 * arc, 0.0, 0.0)
+            rots["BackRightLeg1"] = (0.55 * arc, 0.0, 0.0)
 
     elif name == "Hit":
-        k = math.sin(u * math.pi)
-        if "Spine" in bone_names:
-            rots["Spine"] = (k * 0.25, 0.0, k * 0.10)
-        if "Chest" in bone_names:
-            rots["Chest"] = (k * 0.28, 0.0, -k * 0.08)
-        if "Head" in bone_names:
-            rots["Head"] = (k * 0.35, 0.0, 0.0)
-        if has_arms:
-            rots["LeftUpperArm"] = (k * 0.35, -k * 0.25, 0.0)
-            rots["RightUpperArm"] = (k * 0.35, k * 0.25, 0.0)
-        root.y = k * 0.06 * rig_h
+        if has_biped or has_arms:
+            rots, root = _eval_pose_table(_HIT_KF, u, cyclic=False)
+        else:
+            k = math.sin(u * math.pi)
+            if "Spine" in bone_names:
+                rots["Spine"] = (-k * 0.24, 0.0, k * 0.10)
+            if "Head" in bone_names:
+                rots["Head"] = (-k * 0.32, 0.0, -k * 0.14)
+            root.y = k * 0.06 * rig_h
 
     elif name == "Death":
-        t = min(1.0, u / 0.85)
-        e = t * t * (3.0 - 2.0 * t)
-        if root_bone_name in bone_names:
-            rots[root_bone_name] = (e * 1.48, 0.0, e * 0.12)
-        if "Spine" in bone_names:
-            rots["Spine"] = (e * 0.12, 0.0, 0.0)
-        if "Head" in bone_names:
-            rots["Head"] = (-e * 0.25, 0.0, e * 0.25)
-        if has_arms:
-            rots["LeftUpperArm"] = (0.0, -e * 0.55, 0.0)
-            rots["RightUpperArm"] = (0.0, e * 0.65, 0.0)
-        root.z = -e * 0.42 * rig_h
+        if has_biped:
+            rots, root = _eval_pose_table(_DEATH_KF, u, cyclic=False)
+        else:
+            t = _smoothstep(min(1.0, u / 0.85))
+            rots[root_bone_name] = (-t * 1.46, t * 0.22, t * 0.18)
+            root.z = t * _death_floor_dz
 
     elif name == "Fly":
         for i in range(1, 4):
@@ -463,26 +1022,41 @@ def clip_pose(name, u):
         rots[root_bone_name] = (0.0, 0.0, w)
         root.z = math.sin(w) * 0.08 * rig_h
 
-    return rots, root
+    return rots, root, mat_rots
 
 
 CLIP_FRAMES = {
-    "Idle": 36,
-    "Walk": 24,
-    "Run": 16,
-    "Attack": 20,
-    "Jump": 24,
-    "Hit": 14,
-    "Death": 24,
-    "Fly": 20,
+    "Idle": 40,
+    "Walk": 28,
+    "Run": 18,
+    "Attack": 28,
+    "Jump": 28,
+    "Hit": 18,
+    "Death": 36,
+    "Fly": 24,
     "Tail_Wag": 24,
     "Slither": 24,
     "Open": 32,
     "Float_Spin": 48,
+    "Hand_Idle": 36,
+    "Grip_Handle": 24,
+    "Grip_Trigger": 24,
+    "Fist": 24,
+    "Open_Spread": 24,
+    "Point": 24,
+    "Pinch": 24,
+    "Talk": 32,
+    "Nod": 24,
+    "Look_Around": 48,
+    "Open_Wide": 24,
 }
 
 
 def clip_supported(name):
+    if name in ("Hand_Idle", "Grip_Handle", "Grip_Trigger", "Fist", "Open_Spread", "Point", "Pinch"):
+        return has_hand
+    if name in ("Talk", "Nod", "Look_Around", "Open_Wide"):
+        return has_head_bust
     if name == "Fly":
         return has_wings
     if name == "Tail_Wag":
@@ -511,8 +1085,8 @@ for cname in req_clips:
     reset_pose(tgt_arm)
     for fi in range(n_frames + 1):
         u = float(fi) / float(n_frames)
-        rots, root_off = clip_pose(cname, u)
-        apply_procedural_frame(rots, root_off, fi + 1)
+        rots, root_off, mat_rots = clip_pose(cname, u)
+        apply_procedural_frame(rots, root_off, fi + 1, mat_rots=mat_rots)
     push_nla(tgt_arm, cname, act, 1)
     bind_action(tgt_arm, None)
     kept_actions.add(act)
@@ -644,13 +1218,18 @@ if ext_anim and os.path.isfile(ext_anim):
 if not baked_clips:
     raise RuntimeError("No clips could be baked onto this skeleton.")
 
-# Restore Closest (Nearest) interpolation on PS1 materials before export
+# Restore Closest (Nearest) interpolation on PS1 color maps only (never Non-Color normal maps)
 for m_obj in meshes:
     for mat in m_obj.data.materials:
         if mat and mat.name in closest_materials and mat.use_nodes and mat.node_tree:
             for node in mat.node_tree.nodes:
                 if node.type == "TEX_IMAGE":
-                    node.interpolation = "Closest"
+                    img = getattr(node, "image", None)
+                    cs = img.colorspace_settings.name if img else ""
+                    if cs == "Non-Color":
+                        node.interpolation = "Linear"
+                    else:
+                        node.interpolation = "Closest"
 
 os.makedirs(os.path.dirname(os.path.abspath(out_glb)), exist_ok=True)
 bpy.ops.object.select_all(action="DESELECT")
