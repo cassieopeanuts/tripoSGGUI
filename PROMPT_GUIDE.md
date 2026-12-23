@@ -11,7 +11,7 @@ Every rule below maps directly to a concrete failure mode in single-image 3D rec
 | # | Rule | Why It Matters |
 |---|------|----------------|
 | **1** | **Pure orthographic camera** (`0°` pitch, `0°` yaw, zero perspective tilt) | Perspective distortion makes feet drift apart, heads inflate, and front/back silhouettes fail to line up on the UV plane. |
-| **2** | **Pure solid flat `#FFFFFF` background, zero cast shadow** | TripoSG Studio runs a border flood-fill alpha cutout that cleanly strips pure `#FFFFFF` *while preserving bright white/ivory highlights inside the subject* (and avoids `rembg` eating pale robes or bone). Floor shadows become phantom blobs. |
+| **2** | **Pure solid flat `#FFFFFF` background (or `#FF00FF` / `#00FF00` / `#808080` for hollow props), zero cast shadow** | TripoSG Studio auto-detects the 4-corner backdrop color and strips both the outer background and flat interior holes (wheel spokes, canopy arches, cages) while preserving shaded bright highlights. For hollow props that also contain bright white materials, a flat chroma-key (`#FF00FF` / `#00FF00`) or neutral `#808080` backdrop makes interior holes 100% unambiguous. Floor shadows become phantom blobs. |
 | **3** | **Flat, even diffuse "albedo-first" lighting** | No dramatic side-lighting, rim light, bloom, glow, fog, or vignette. Any strong cast shadow gets baked permanently into the 3D texture, fighting your game engine's real-time lighting. Shade crevices only with subtle hand-painted ambient occlusion / grime. |
 | **4** | **Symmetrical A-pose with clear silhouette gaps** | Arms angled out ~`30°` away from the torso, feet shoulder-width apart and flat on one horizontal ground line. Touching arms/cloaks fuse into the torso during marching cubes reconstruction. |
 | **5** | **Chunky, solid, connected low-poly forms** | Avoid floating particles, magic orbs, sparks, smoke, paper-thin ribbons, delicate chains, feathers, and wire-thin splayed fingers. Keep weapons, staves, shields, and lanterns **separate** as standalone prop generations so they don't fuse into the character mesh. |
@@ -56,6 +56,8 @@ Lighting & Cleanliness: Identical flat, even diffuse albedo-first lighting, no c
 Orthographic straight-on front view of a single [PROP NAME], centered upright with a 15% margin on all four sides. Pure solid flat #FFFFFF white background, zero floor plane, zero cast shadow, zero glow, zero smoke, zero floating particles, zero hands holding it, zero text. Chunky, thick, solid silhouette built for low-poly 3D image-to-3D reconstruction (avoid paper-thin blades or hair-thin rings). [STYLE/PALETTE]. Flat, even diffuse albedo-first lighting with subtle hand-painted wear and crevice darkening only.
 ```
 
+> **Tip for hollow props (carts, spoked wheels, cages, fences, arches):** If the prop has internal openings *and* pale/white materials, replace `#FFFFFF` with a flat neutral `#808080` gray or chroma-key `#FF00FF` / `#00FF00` background. TripoSG Studio samples the four corners automatically and strips all enclosed holes cleanly before edge-bleeding.
+
 ---
 
 ## Quick Troubleshooting
@@ -63,6 +65,7 @@ Orthographic straight-on front view of a single [PROP NAME], centered upright wi
 | Symptom in TripoSG Studio | Root Cause | Prompt / Input Fix |
 |---------------------------|------------|--------------------|
 | White halo or eaten edges around the model | Off-white `#F2F2F2` background, floor shadow, or soft glow | Re-prompt with *"pure solid flat `#FFFFFF` background, zero cast shadow, zero glow, hard crisp outer silhouette"* |
+| White patches inside wheel spokes, arches, or gaps | Hollow interior gap filled with flat background color (or white cloth next to white BG) | TripoSG Studio strips flat interior holes automatically on **Re-Bake**; for props that also have bright white paint/cloth, re-generate on flat `#808080` gray or `#FF00FF` / `#00FF00` chroma-key |
 | Arms or cloak fused into the torso | Narrow stance or hanging sleeves touching the hips | Increase pose separation: *"30–35 degree A-pose, clear white space between arms, sleeves, and torso"* |
 | Snapped/missing thin parts or floating noise blobs | Sparks, orbs, chains, thin feathers, or long wooden staves | Remove all VFX and thin attachments; generate weapons/staves as standalone props |
 | Back texture seams / belt doesn't match side-to-side | Turn 2 wasn't mirrored from viewer's left/right, or camera pitched | Explicitly list mirrored viewer-side positions in Turn 2 and insist on identical vertical landmark heights |

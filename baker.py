@@ -40,8 +40,8 @@ def _locate_gltfpack() -> Optional[str]:
     return shutil.which("gltfpack")
 
 
-def _extract_fg_mask(img_path: Path) -> "tuple[np.ndarray, np.ndarray]":
-    """Return (rgb, fg_mask) using alpha or border-connected white background removal."""
+def _extract_fg_mask(img_path: Path, remove_holes: bool = True) -> "tuple[np.ndarray, np.ndarray]":
+    """Return (rgb, fg_mask) using alpha, 4-corner backdrop detection, and optional flat interior-hole removal."""
     import cv2
     import numpy as np
     from PIL import Image
@@ -53,25 +53,86 @@ def _extract_fg_mask(img_path: Path) -> "tuple[np.ndarray, np.ndarray]":
 
     if has_alpha:
         fg = alpha > 24
-    else:
-        max_c = rgb.max(axis=2)
-        min_c = rgb.min(axis=2)
-        sat = max_c.astype(np.int16) - min_c.astype(np.int16)
-        cand_bg = ((min_c >= 232) & (sat <= 18)).astype(np.uint8)
-        _, labels = cv2.connectedComponents(cand_bg, connectivity=4)
-        border_labels = (
-            set(np.unique(labels[0, :]).tolist())
-            | set(np.unique(labels[-1, :]).tolist())
-            | set(np.unique(labels[:, 0]).tolist())
-            | set(np.unique(labels[:, -1]).tolist())
-        )
-        border_labels.discard(0)
-        bg = np.isin(labels, list(border_labels))
-        fg = ~bg
         kernel = np.ones((3, 3), np.uint8)
-        fg_eroded = cv2.erode(fg.astype(np.uint8), kernel, iterations=1) > 0
-        if fg_eroded.any():
-            fg = fg_eroded
+        fg_er = cv2.erode(fg.astype(np.uint8), kernel, iterations=1) > 0
+        if int(fg_er.sum()) >= int(0.6 * int(fg.sum())):
+            fg = fg_er
+        return rgb, fg
+
+    h, w = rgb.shape[:2]
+    ps = max(4, min(16, min(h, w) // 32))
+    corners = np.concatenate([
+        rgb[:ps, :ps].reshape(-1, 3),
+        rgb[:ps, -ps:].reshape(-1, 3),
+        rgb[-ps:, :ps].reshape(-1, 3),
+        rgb[-ps:, -ps:].reshape(-1, 3),
+    ], axis=0)
+    bg_rgb = np.median(corners, axis=0).astype(np.float32)
+    bg_sat = float(bg_rgb.max() - bg_rgb.min())
+    is_chroma = bg_sat >= 40.0
+    is_white_bg = (float(bg_rgb.min()) >= 230.0) and (bg_sat <= 20.0)
+
+    diff = np.abs(rgb.astype(np.float32) - bg_rgb[None, None, :]).max(axis=2)
+    sat = rgb.max(axis=2).astype(np.int16) - rgb.min(axis=2).astype(np.int16)
+
+    if is_chroma:
+        cand_bg = (diff <= 42.0).astype(np.uint8)
+    elif is_white_bg:
+        cand_bg = ((rgb.min(axis=2) >= 232) & (sat <= 18)).astype(np.uint8)
+    else:
+        cand_bg = (diff <= 22.0).astype(np.uint8)
+
+    _, labels = cv2.connectedComponents(cand_bg, connectivity=4)
+    border_labels = (
+        set(np.unique(labels[0, :]).tolist())
+        | set(np.unique(labels[-1, :]).tolist())
+        | set(np.unique(labels[:, 0]).tolist())
+        | set(np.unique(labels[:, -1]).tolist())
+    )
+    border_labels.discard(0)
+    bg_outer = np.isin(labels, list(border_labels))
+
+    bg_holes = np.zeros_like(bg_outer)
+    if remove_holes:
+        if is_chroma:
+            bg_holes = (cand_bg > 0) & (~bg_outer)
+        else:
+            gray = rgb.mean(axis=2).astype(np.float32)
+            mean_g = cv2.boxFilter(gray, cv2.CV_32F, (5, 5))
+            sq_g = cv2.boxFilter(gray * gray, cv2.CV_32F, (5, 5))
+            std_g = np.sqrt(np.maximum(0.0, sq_g - mean_g * mean_g))
+            tight_bg = (diff <= 14.0) & (~bg_outer)
+            if is_white_bg:
+                tight_bg = tight_bg & (sat <= 12)
+            n_cc, cc_lbl, cc_stats, _ = cv2.connectedComponentsWithStats(tight_bg.astype(np.uint8), connectivity=4)
+            k3 = np.ones((3, 3), np.uint8)
+            for cid in range(1, n_cc):
+                area = int(cc_stats[cid, cv2.CC_STAT_AREA])
+                if area < 12:
+                    continue
+                cmask = cc_lbl == cid
+                if area >= 64:
+                    core = cv2.erode(cmask.astype(np.uint8), k3, iterations=1) > 0
+                    if not core.any():
+                        core = cmask
+                else:
+                    core = cmask
+                if float(np.median(diff[core])) <= 7.0 and float(np.median(std_g[core])) <= 3.5:
+                    bg_holes |= cmask
+            if bg_holes.any():
+                dil = cv2.dilate(bg_holes.astype(np.uint8), np.ones((5, 5), np.uint8), iterations=1) > 0
+                bg_holes = bg_holes | (dil & (cand_bg > 0) & (~bg_outer))
+
+    fg = ~(bg_outer | bg_holes)
+    fg_sum = int(fg.sum())
+    kernel = np.ones((3, 3), np.uint8)
+    fg_er2 = cv2.erode(fg.astype(np.uint8), kernel, iterations=2) > 0
+    if int(fg_er2.sum()) >= int(0.55 * fg_sum):
+        fg = fg_er2
+    else:
+        fg_er1 = cv2.erode(fg.astype(np.uint8), kernel, iterations=1) > 0
+        if fg_er1.any():
+            fg = fg_er1
     return rgb, fg
 
 
@@ -314,18 +375,7 @@ def _prepare_normal_bleed(normal_path: Path, ref_img_path: Optional[Path], out_p
         if 0.03 <= frac <= 0.96:
             fg = cand
     if fg is None and ref_img_path and ref_img_path.is_file():
-        ref_arr = np.asarray(Image.open(ref_img_path).convert("RGBA"))
-        ra = ref_arr[..., 3]
-        if float((ra < 250).mean()) >= 0.01:
-            rfg = ra > 15
-        else:
-            rrgb = ref_arr[..., :3]
-            sat = rrgb.max(axis=2).astype(np.int16) - rrgb.min(axis=2).astype(np.int16)
-            cbg = ((rrgb.min(axis=2) >= 232) & (sat <= 18)).astype(np.uint8)
-            _, lbls = cv2.connectedComponents(cbg, connectivity=4)
-            bl = set(np.unique(lbls[0, :]).tolist()) | set(np.unique(lbls[-1, :]).tolist()) | set(np.unique(lbls[:, 0]).tolist()) | set(np.unique(lbls[:, -1]).tolist())
-            bl.discard(0)
-            rfg = ~np.isin(lbls, list(bl))
+        _, rfg = _extract_fg_mask(ref_img_path)
         if rfg.any():
             fg = cv2.resize(rfg.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST) > 0
 
