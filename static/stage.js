@@ -10,6 +10,8 @@ import { updateRigGuideHud } from './rig_guide.js';
 let _stageHooks = {
   setBusy: () => {},
   startPolling: () => {},
+  onEnterStage: () => {},
+  onExitStage: () => {},
 };
 export function initStageHooks(hooks) {
   _stageHooks = { ..._stageHooks, ...hooks };
@@ -120,7 +122,11 @@ function setStageFpsCam(on) {
 
 function setStageMode(on) {
   state.stageMode = !!on;
-  $('btn-stage-mode')?.classList.toggle('active', state.stageMode);
+  $('btn-mode-create')?.classList.toggle('active', !state.stageMode);
+  $('btn-mode-stage')?.classList.toggle('active', state.stageMode);
+  $('library-strip')?.classList.toggle('stage-active', state.stageMode);
+  const libHint = $('library-mode-hint');
+  if (libHint) libHint.textContent = state.stageMode ? 'Stage Mode: click a card to ADD to scene' : 'Click to inspect';
   $('single-sidebar-panels')?.classList.toggle('hidden', state.stageMode);
   $('stage-sidebar-panels')?.classList.toggle('hidden', !state.stageMode);
 
@@ -128,8 +134,10 @@ function setStageMode(on) {
   $('mesh-mode-group')?.classList.toggle('hidden', state.stageMode);
   $('btn-rig-guide')?.classList.toggle('hidden', state.stageMode);
   $('vp-channel')?.classList.toggle('hidden', state.stageMode);
+  $('btn-autospin')?.classList.toggle('hidden', state.stageMode);
   $('stage-toolbar')?.classList.toggle('hidden', !state.stageMode);
   if (state.stageMode) {
+    _stageHooks.onEnterStage();
     $('rig-toolbar')?.classList.add('hidden');
     $('rig-guide-hud')?.classList.add('hidden');
     modelGroup.visible = false;
@@ -156,10 +164,13 @@ function setStageMode(on) {
     if (state.skeletonHelper) state.skeletonHelper.visible = state.showSkeleton;
     camera.fov = 40;
     camera.updateProjectionMatrix();
-    if (state.meshView === 'rigged' || state.meshView === 'animated') {
+    if (state.selectedModel?.mode !== 'stage' && (state.meshView === 'rigged' || state.meshView === 'animated')) {
+      $('rig-toolbar')?.classList.remove('hidden');
+    } else if (state.selectedModel?.mode === 'stage' && state.meshView === 'animated') {
       $('rig-toolbar')?.classList.remove('hidden');
     }
     updateRigGuideHud();
+    _stageHooks.onExitStage();
   }
 }
 
@@ -423,6 +434,10 @@ function renderStageList() {
   const host = $('stage-items-list');
   const hint = $('stage-count-hint');
   if (hint) hint.textContent = `${state.stageItems.length} item${state.stageItems.length === 1 ? '' : 's'}`;
+  if (state.stageMode) {
+    const mp = $('model-stats-pill');
+    if (mp) mp.textContent = `Stage: ${state.stageItems.length} item${state.stageItems.length === 1 ? '' : 's'}`;
+  }
   const hasItems = state.stageItems.length > 0;
   if ($('btn-stage-export-glb')) $('btn-stage-export-glb').disabled = !hasItems || state.jobRunning;
   if ($('btn-stage-copy-json')) $('btn-stage-copy-json').disabled = !hasItems;
@@ -817,7 +832,8 @@ canvas.addEventListener('pointerup', (e) => {
 });
 
 // Stage Mode UI event wiring
-$('btn-stage-mode')?.addEventListener('click', () => setStageMode(!state.stageMode));
+$('btn-mode-create')?.addEventListener('click', () => setStageMode(false));
+$('btn-mode-stage')?.addEventListener('click', () => setStageMode(true));
 $('btn-stage-fps-hands')?.addEventListener('click', () => { pushStageUndo(); arrangeFpsDualHands(); });
 $('btn-stage-undo')?.addEventListener('click', undoStage);
 $('btn-stage-redo')?.addEventListener('click', redoStage);

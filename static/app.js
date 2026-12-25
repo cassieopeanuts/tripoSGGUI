@@ -20,7 +20,7 @@ import {
 import {
   initStageHooks, pushStageUndo, undoStage, redoStage,
   addModelToStage, syncStageInspectorTransformOnly,
-  setStageGizmoMode, removeStageItem,
+  setStageGizmoMode, removeStageItem, setStageMode,
 } from './stage.js';
 
 registerViewerHooks({
@@ -102,7 +102,7 @@ function loadGlbUrl(url, isPs1 = false) {
       if (boneNames.length > 0 || gltfClips.length > 0) {
         if (boneNames.length > 0) {
           const helper = new THREE.SkeletonHelper(root);
-          helper.visible = state.showSkeleton;
+          helper.visible = state.showSkeleton && !state.stageMode;
           if (helper.material) {
             helper.material.depthTest = false;
             helper.material.transparent = true;
@@ -113,7 +113,7 @@ function loadGlbUrl(url, isPs1 = false) {
           scene.add(helper);
           state.skeletonHelper = helper;
         }
-        if (rigBar) rigBar.classList.remove('hidden');
+        if (rigBar && !state.stageMode) rigBar.classList.remove('hidden');
         if (gltfClips.length > 0) {
           state.gltfClips = gltfClips;
           state.mixer = new THREE.AnimationMixer(root);
@@ -423,6 +423,9 @@ function readImageFile(file, slot) {
         if (!$('model-name').value.trim()) {
           $('model-name').value = file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ');
         }
+        if (!state.selectedModel && $('model-stats-pill')) {
+          $('model-stats-pill').textContent = 'New model ready';
+        }
       } else {
         state[`${slot}DataUrl`] = dataUrl;
         state[`${slot}Cleared`] = false;
@@ -563,10 +566,11 @@ function applyVisualStylePreset(styleVal) {
 
 function applyPreset(name, overwriteControls = true) {
   const known = ['creature', 'prop', 'hand', 'head', 'modular', 'raw'];
-  const uiMode = name === 'ps1' ? 'creature' : (known.includes(name) ? name : 'creature');
-  state.preset = name === 'ps1' ? 'creature' : uiMode;
+  const isStage = name === 'stage';
+  const uiMode = name === 'ps1' ? 'creature' : (known.includes(name) ? name : (isStage ? '' : 'creature'));
+  state.preset = name === 'ps1' ? 'creature' : (uiMode || 'creature');
   document.querySelectorAll('.preset-btn').forEach((b) => {
-    b.classList.toggle('active', b.dataset.preset === uiMode);
+    b.classList.toggle('active', !!uiMode && b.dataset.preset === uiMode);
   });
   if (overwriteControls) {
     if (uiMode === 'creature') {
@@ -757,8 +761,11 @@ function activeModelUrl(m) {
 }
 
 function updateTopbarForModel(m) {
+  const banner = $('stage-asset-banner');
+  const stageInfo = $('stage-asset-info');
+  const editForm = $('single-edit-form');
   if (!m) {
-    $('model-stats-pill').textContent = 'No model loaded';
+    $('model-stats-pill').textContent = state.frontDataUrl ? 'New model ready' : 'New model';
     $('btn-view-atlas').disabled = true;
     if ($('btn-export-pack')) $('btn-export-pack').disabled = true;
     $('btn-download-glb').disabled = true;
@@ -767,26 +774,85 @@ function updateTopbarForModel(m) {
     if ($('btn-mirror')) $('btn-mirror').disabled = true;
     $('btn-rig').disabled = true;
     $('btn-animate').disabled = true;
+    if ($('btn-rig-guide')) $('btn-rig-guide').disabled = true;
+    if (banner) banner.classList.add('hidden');
+    if (editForm) editForm.classList.remove('hidden');
+    if ($('btn-generate')) $('btn-generate').disabled = state.jobRunning;
     return;
   }
+  const isStage = m.mode === 'stage';
   const st = activeModelStats(m);
-  const bonePart = st.bones > 0 ? ` • ${st.bones} bones` : '';
+  const boneCnt = st.bones || 0;
+  const bonePart = boneCnt > 0 ? ` • ${boneCnt} bone${boneCnt === 1 ? '' : 's'}` : '';
   const clipCnt = Array.isArray(st.animations) ? st.animations.length : 0;
-  const clipPart = clipCnt > 0 ? ` • ${clipCnt} clips` : '';
+  const clipPart = clipCnt > 0 ? ` • ${clipCnt} clip${clipCnt === 1 ? '' : 's'}` : '';
   $('model-stats-pill').textContent = `${(st.triangles || 0).toLocaleString()} tris${bonePart}${clipPart} • ${fmtBytes(st.bytes)} • ${st.height_m || '?'} m`;
   $('btn-view-atlas').disabled = !m.has_atlas;
   if ($('btn-export-pack')) $('btn-export-pack').disabled = !(m.has_baked || m.has_rigged || m.has_animated || m.has_raw);
   $('btn-download-glb').disabled = !(m.has_baked || m.has_rigged || m.has_animated || m.has_raw);
   $('btn-open-folder').disabled = false;
-  $('btn-rebake').disabled = state.jobRunning || !m.has_raw;
-  if ($('btn-mirror')) $('btn-mirror').disabled = state.jobRunning || !(m.has_baked || m.has_raw);
-  $('btn-rig').disabled = state.jobRunning || !(m.has_baked || m.has_raw);
-  $('btn-animate').disabled = state.jobRunning || !m.has_rigged;
+  $('btn-rebake').disabled = isStage || state.jobRunning || !m.has_raw;
+  if ($('btn-mirror')) $('btn-mirror').disabled = isStage || state.jobRunning || !(m.has_baked || m.has_raw);
+  $('btn-rig').disabled = isStage || state.jobRunning || !(m.has_baked || m.has_raw);
+  $('btn-animate').disabled = isStage || state.jobRunning || !m.has_rigged;
+  const rgBtn = $('btn-rig-guide');
+  if (rgBtn) {
+    rgBtn.disabled = isStage;
+    rgBtn.title = isStage
+      ? 'Rig Guide is disabled for combined Stage assemblies'
+      : 'Preview & adjust skeleton landmarks live in 3D';
+  }
+  if (banner) {
+    banner.classList.toggle('hidden', !isStage);
+    if (isStage && stageInfo) {
+      const itemsCnt = m.stage?.items?.length || 0;
+      const names = (m.stage?.items || []).map((it) => it.name).filter(Boolean).join(' + ');
+      stageInfo.textContent = `Combined scene${itemsCnt ? ` (${itemsCnt} items${names ? `: ${names}` : ''})` : ''} • ${boneCnt} bones • ${(st.triangles || 0).toLocaleString()} tris. Open in Stage Mode or start a new model.`;
+    }
+  }
+  if (editForm) editForm.classList.toggle('hidden', isStage);
+  if ($('btn-generate')) $('btn-generate').disabled = state.jobRunning;
+}
+
+function startNewModel(focusName = true) {
+  if (state.stageMode) setStageMode(false);
+  state.selectedModel = null;
+  state.frontDataUrl = null;
+  state.backDataUrl = null;
+  state.leftDataUrl = null;
+  state.rightDataUrl = null;
+  state.topDataUrl = null;
+  state.normalDataUrl = null;
+  state.normal_backDataUrl = null;
+  state.backCleared = false;
+  state.leftCleared = false;
+  state.rightCleared = false;
+  state.topCleared = false;
+  state.normalCleared = false;
+  state.normal_backCleared = false;
+  state.jointOverrides = {};
+  state.vpChannel = 'pbr';
+  if ($('vp-channel')) $('vp-channel').value = 'pbr';
+  if ($('model-name')) $('model-name').value = '';
+  for (const s of ['front', 'back', 'left', 'right', 'top', 'normal', 'normal_back']) {
+    setSlotPreview(s, null);
+  }
+  if (state.showRigGuide) setRigGuideVisible(false);
+  clearWeightHeatmap();
+  clearViewportModel();
+  $('vp-empty')?.classList.remove('hidden');
+  const vpTitle = document.querySelector('#vp-empty .vp-empty-title');
+  if (vpTitle) vpTitle.textContent = 'Drop a Front image anywhere to generate your 3D model';
+  updateTopbarForModel(null);
+  applyPreset(state.preset && state.preset !== 'stage' ? state.preset : 'creature', false);
+  renderLibrary();
+  if (focusName) $('model-name')?.focus();
 }
 
 function selectModel(modelId) {
   const m = state.models.find((x) => x.id === modelId);
   if (!m) return;
+  const changed = state.selectedModel?.id !== m.id;
   state.selectedModel = m;
   state.frontDataUrl = null;
   state.backDataUrl = null;
@@ -801,6 +867,17 @@ function selectModel(modelId) {
   state.topCleared = false;
   state.normalCleared = false;
   state.normal_backCleared = false;
+
+  if (changed) {
+    clearWeightHeatmap();
+    if (state.vpChannel !== 'pbr') {
+      state.vpChannel = 'pbr';
+      if ($('vp-channel')) $('vp-channel').value = 'pbr';
+    }
+  }
+  if (m.mode === 'stage' && state.showRigGuide) {
+    setRigGuideVisible(false);
+  }
 
   setSlotPreview('front', m.urls.front, m.has_front ? 'loaded' : '');
   setSlotPreview('back', m.urls.back, m.has_back ? 'loaded' : '');
@@ -842,12 +919,15 @@ function renderLibrary() {
     const thumb = m.urls.front ? `<img src="${m.urls.front}" alt="${m.name}" />` : `<div style="height:68px;background:#121622"></div>`;
     const renameBtn = m.builtin ? '' : `<button type="button" class="card-rename" title="Rename model">✎</button>`;
     const delBtn = m.builtin ? '' : `<button type="button" class="card-del" title="Delete model">×</button>`;
-    const badge = m.has_animated
-      ? `<span class="card-badge card-badge-anim">ANIM</span>`
-      : (m.has_rigged ? `<span class="card-badge">RIG</span>` : '');
+    const badge = m.mode === 'stage'
+      ? `<span class="card-badge card-badge-stage">STAGE</span>`
+      : (m.has_animated
+        ? `<span class="card-badge card-badge-anim">ANIM</span>`
+        : (m.has_rigged ? `<span class="card-badge">RIG</span>` : ''));
     const clipCnt = m.animated_stats?.animations?.length || 0;
+    const boneCnt = m.animated_stats?.bones || m.rigged_stats?.bones || m.stats?.bones || 0;
     const subText = m.has_animated && clipCnt
-      ? `${m.rigged_stats?.bones || '?'}b • ${clipCnt} clips`
+      ? `${boneCnt || '?'}b • ${clipCnt} clip${clipCnt === 1 ? '' : 's'}`
       : (m.has_rigged && m.rigged_stats?.bones
         ? `${(m.stats.triangles || 0).toLocaleString()}t • ${m.rigged_stats.bones}b`
         : `${(m.stats.triangles || 0).toLocaleString()} tris`);
@@ -871,43 +951,16 @@ function renderLibrary() {
     });
     const rBtn = card.querySelector('.card-rename');
     if (rBtn) {
-      rBtn.addEventListener('click', async (e) => {
+      rBtn.addEventListener('click', (e) => {
         e.stopPropagation();
-        const nextName = prompt('Rename model:', m.name);
-        if (!nextName || !nextName.trim() || nextName.trim() === m.name) return;
-        const r = await fetch('/api/rename', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ model_id: m.id, name: nextName.trim() }),
-        });
-        const j = await r.json().catch(() => ({}));
-        if (!r.ok) {
-          toast(j.error || 'Rename failed', 'err');
-          return;
-        }
-        m.name = j.name;
-        if (state.selectedModel?.id === m.id && $('model-name')) $('model-name').value = j.name;
-        renderLibrary();
-        toast(`Renamed to "${j.name}"`, 'ok');
+        openRenameModal(m);
       });
     }
     const dBtn = card.querySelector('.card-del');
     if (dBtn) {
-      dBtn.addEventListener('click', async (e) => {
+      dBtn.addEventListener('click', (e) => {
         e.stopPropagation();
-        if (!confirm(`Delete "${m.name}"?`)) return;
-        const r = await fetch('/api/delete', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ model_id: m.id }),
-        });
-        if (!r.ok) {
-          const j = await r.json().catch(() => ({}));
-          toast(j.error || 'Delete failed', 'err');
-          return;
-        }
-        toast(`Deleted ${m.name}`, 'ok');
-        await refreshModels(state.selectedModel?.id === m.id ? null : state.selectedModel?.id);
+        openDeleteModal(m);
       });
     }
     host.appendChild(card);
@@ -921,14 +974,29 @@ function updateGpuPillWarm() {
   }
   const unloadBtn = $('btn-unload-gpu');
   if (unloadBtn) {
-    unloadBtn.classList.toggle('hidden', !(state.workerWarm && !state.jobRunning));
+    unloadBtn.classList.remove('hidden');
+    if (state.jobRunning) {
+      unloadBtn.disabled = true;
+      unloadBtn.classList.remove('is-warm');
+      unloadBtn.textContent = 'GPU Busy';
+      unloadBtn.title = 'Wait or cancel the active job before unloading GPU VRAM';
+    } else if (state.workerWarm) {
+      unloadBtn.disabled = false;
+      unloadBtn.classList.add('is-warm');
+      unloadBtn.textContent = 'Unload GPU';
+      unloadBtn.title = 'Free TripoSG weights from GPU VRAM now';
+    } else {
+      unloadBtn.disabled = true;
+      unloadBtn.classList.remove('is-warm');
+      unloadBtn.textContent = 'VRAM Free';
+      unloadBtn.title = 'GPU VRAM is already free (worker cold)';
+    }
   }
 }
 
 async function refreshDoctor() {
   try {
-    const r = await fetch('/api/doctor');
-    const d = await r.json();
+    const d = await apiDoctor();
     const pill = $('gpu-pill');
     const sub = $('brand-sub');
     state.workerWarm = !!d.worker_warm;
@@ -980,17 +1048,19 @@ async function refreshDoctor() {
 }
 
 async function refreshModels(preferId = null) {
-  const r = await fetch('/api/models');
-  const data = await r.json();
+  const data = await apiListModels();
   state.models = data.models || [];
   renderLibrary();
   if (preferId && state.models.some((m) => m.id === preferId)) {
     selectModel(preferId);
   } else if (!state.selectedModel && state.models.length > 0) {
-    selectModel(state.models[0].id);
+    // Prefer newest single (non-stage) model on boot so generation controls are immediately unlocked
+    const firstSingle = state.models.find((m) => m.mode !== 'stage') || state.models[0];
+    selectModel(firstSingle.id);
   } else if (state.selectedModel && !state.models.some((m) => m.id === state.selectedModel.id)) {
     state.selectedModel = null;
-    if (state.models.length > 0) selectModel(state.models[0].id);
+    const nextSingle = state.models.find((m) => m.mode !== 'stage') || state.models[0];
+    if (nextSingle) selectModel(nextSingle.id);
     else {
       clearViewportModel();
       $('vp-empty').classList.remove('hidden');
@@ -1001,18 +1071,31 @@ async function refreshModels(preferId = null) {
 
 function setBusy(busy) {
   state.jobRunning = busy;
-  $('btn-generate').disabled = busy;
-  $('btn-rebake').disabled = busy || !state.selectedModel?.has_raw;
-  if ($('btn-mirror')) $('btn-mirror').disabled = busy || !(state.selectedModel?.has_baked || state.selectedModel?.has_raw);
-  $('btn-rig').disabled = busy || !(state.selectedModel?.has_baked || state.selectedModel?.has_raw);
-  $('btn-animate').disabled = busy || !state.selectedModel?.has_rigged;
+  const isStage = state.selectedModel?.mode === 'stage';
+  $('btn-generate').disabled = busy || (isStage && !state.frontDataUrl);
+  $('btn-rebake').disabled = busy || isStage || !state.selectedModel?.has_raw;
+  if ($('btn-mirror')) $('btn-mirror').disabled = busy || isStage || !(state.selectedModel?.has_baked || state.selectedModel?.has_raw);
+  $('btn-rig').disabled = busy || isStage || !(state.selectedModel?.has_baked || state.selectedModel?.has_raw);
+  $('btn-animate').disabled = busy || isStage || !state.selectedModel?.has_rigged;
   const cancelBtn = $('btn-cancel-job');
   if (cancelBtn) cancelBtn.classList.toggle('hidden', !busy);
   updateGpuPillWarm();
 }
 
+let _drawerAutoHideTimer = null;
+function _scheduleDrawerAutoHide() {
+  clearTimeout(_drawerAutoHideTimer);
+  _drawerAutoHideTimer = setTimeout(() => {
+    const logsEl = $('job-logs');
+    if (!state.jobRunning && logsEl && logsEl.classList.contains('hidden')) {
+      $('job-drawer')?.classList.add('hidden');
+    }
+  }, 5000);
+}
+
 function startPolling() {
   clearInterval(state.pollTimer);
+  clearTimeout(_drawerAutoHideTimer);
   $('job-drawer').classList.remove('hidden');
   state.pollTimer = setInterval(pollJob, 700);
   pollJob();
@@ -1020,8 +1103,7 @@ function startPolling() {
 
 async function pollJob() {
   try {
-    const r = await fetch('/api/job');
-    const j = await r.json();
+    const j = await apiJobStatus();
     $('job-stage').textContent = j.stage || j.status;
     $('job-elapsed').textContent = `${(j.elapsed_s || 0).toFixed(1)}s`;
     $('job-progress').style.width = `${j.progress || 0}%`;
@@ -1039,10 +1121,11 @@ async function pollJob() {
       clearInterval(state.pollTimer);
       setBusy(false);
       if (j.status === 'done' && j.model_id) {
+        _scheduleDrawerAutoHide();
         if (j.kind === 'stage_export') {
           if ($('stage-name')) $('stage-name').value = '';
           toast('Combined stage GLB exported! Scene Name cleared for next export.', 'ok');
-          await refreshModels(state.stageMode ? state.selectedModel?.id : j.model_id);
+          await refreshModels(state.stageMode ? null : j.model_id);
           return;
         }
         if (j.kind === 'animate') {
@@ -1084,7 +1167,7 @@ async function pollJob() {
 }
 
 async function handleGenerate() {
-  if (!state.frontDataUrl && !state.selectedModel?.has_front) {
+  if (!state.frontDataUrl && (!state.selectedModel?.has_front || state.selectedModel?.mode === 'stage')) {
     toast('Drop a Front concept image first!', 'err');
     return;
   }
@@ -1330,7 +1413,7 @@ $('rig-preset')?.addEventListener('change', () => {
   state.jointOverrides = {};
   syncClipsForPreset($('rig-preset').value, true);
   updatePipelineCta();
-  if (state.meshVerts?.length) setRigGuideVisible(true);
+  if (state.showRigGuide && state.meshVerts?.length) updateRigGuide();
 });
 $('rig-mode')?.addEventListener('change', updatePipelineCta);
 $('opt-chain-rig')?.addEventListener('change', updatePipelineCta);
@@ -1622,6 +1705,101 @@ $('btn-unload-gpu').addEventListener('click', async () => {
     toast(j.error || 'Could not unload GPU', 'err');
   }
 });
+$('btn-open-in-stage')?.addEventListener('click', () => {
+  const m = state.selectedModel;
+  setStageMode(true);
+  if (m) addModelToStage(m);
+});
+$('btn-new-model')?.addEventListener('click', () => startNewModel(true));
+$('btn-stage-banner-new')?.addEventListener('click', () => startNewModel(true));
+$('btn-lib-new')?.addEventListener('click', () => startNewModel(true));
+
+// Styled Rename & Delete Modals (no blocking browser prompt/confirm)
+let _renameTarget = null;
+function openRenameModal(m) {
+  _renameTarget = m;
+  const inp = $('rename-input');
+  if (inp) inp.value = m.name || m.id;
+  $('rename-modal')?.classList.remove('hidden');
+  setTimeout(() => { inp?.focus(); inp?.select(); }, 20);
+}
+function closeRenameModal() {
+  _renameTarget = null;
+  $('rename-modal')?.classList.add('hidden');
+}
+async function confirmRenameModal() {
+  if (!_renameTarget) return;
+  const nextName = ($('rename-input')?.value || '').trim();
+  if (!nextName) { toast('Name cannot be empty', 'err'); return; }
+  const res = await apiRenameModel(_renameTarget.id, nextName);
+  if (!res.ok) { toast(res.data.error || 'Rename failed', 'err'); return; }
+  _renameTarget.name = res.data.name;
+  if (state.selectedModel?.id === _renameTarget.id && $('model-name')) $('model-name').value = res.data.name;
+  closeRenameModal();
+  renderLibrary();
+  toast(`Renamed to "${res.data.name}"`, 'ok');
+}
+$('btn-close-rename')?.addEventListener('click', closeRenameModal);
+$('btn-rename-cancel')?.addEventListener('click', closeRenameModal);
+$('btn-rename-save')?.addEventListener('click', confirmRenameModal);
+$('rename-modal')?.addEventListener('click', (e) => { if (e.target === $('rename-modal')) closeRenameModal(); });
+$('rename-input')?.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') { e.preventDefault(); confirmRenameModal(); }
+});
+
+let _deleteTarget = null;
+function openDeleteModal(m) {
+  _deleteTarget = m;
+  if ($('delete-model-name')) $('delete-model-name').textContent = `"${m.name}"`;
+  $('delete-modal')?.classList.remove('hidden');
+}
+function closeDeleteModal() {
+  _deleteTarget = null;
+  $('delete-modal')?.classList.add('hidden');
+}
+async function confirmDeleteModal() {
+  if (!_deleteTarget) return;
+  const target = _deleteTarget;
+  closeDeleteModal();
+  const res = await apiDeleteModel(target.id);
+  if (!res.ok) { toast(res.data.error || 'Delete failed', 'err'); return; }
+  toast(`Deleted ${target.name}`, 'ok');
+  await refreshModels(state.selectedModel?.id === target.id ? null : state.selectedModel?.id);
+}
+$('btn-close-delete')?.addEventListener('click', closeDeleteModal);
+$('btn-delete-cancel')?.addEventListener('click', closeDeleteModal);
+$('btn-delete-confirm')?.addEventListener('click', confirmDeleteModal);
+$('delete-modal')?.addEventListener('click', (e) => { if (e.target === $('delete-modal')) closeDeleteModal(); });
+
+// Global Drag-and-Drop: dropping an image anywhere starts a new model into FRONT slot
+let _gdoDepth = 0;
+const _isFileDrag = (e) => e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files');
+window.addEventListener('dragenter', (e) => {
+  if (!_isFileDrag(e)) return;
+  if (e.target.closest?.('.dropzone')) return;
+  _gdoDepth++;
+  $('global-drop-overlay')?.classList.remove('hidden');
+});
+window.addEventListener('dragover', (e) => {
+  if (!_isFileDrag(e)) return;
+  e.preventDefault();
+});
+window.addEventListener('dragleave', (e) => {
+  if (!_isFileDrag(e)) return;
+  _gdoDepth = Math.max(0, _gdoDepth - 1);
+  if (_gdoDepth === 0) $('global-drop-overlay')?.classList.add('hidden');
+});
+window.addEventListener('drop', (e) => {
+  _gdoDepth = 0;
+  $('global-drop-overlay')?.classList.add('hidden');
+  if (e.target.closest?.('.dropzone') || !$('batch-modal')?.classList.contains('hidden')) return;
+  const f = e.dataTransfer?.files?.[0];
+  if (!f || !f.type.startsWith('image/')) return;
+  e.preventDefault();
+  if (state.stageMode || state.selectedModel?.mode === 'stage') startNewModel(false);
+  readImageFile(f, 'front');
+  toast('Loaded image into FRONT slot', 'ok');
+});
 
 $('btn-download-glb').addEventListener('click', () => {
   if (!state.selectedModel) return;
@@ -1783,6 +1961,19 @@ $('mm-erode-px')?.addEventListener('input', (e) => {
 
 
 window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    for (const id of ['rename-modal', 'delete-modal', 'mask-modal', 'atlas-modal', 'batch-modal']) {
+      const el = $(id);
+      if (el && !el.classList.contains('hidden')) { el.classList.add('hidden'); return; }
+    }
+    const lp = $('light-popover');
+    if (lp && !lp.classList.contains('hidden')) {
+      lp.classList.add('hidden');
+      $('btn-light-panel')?.classList.remove('active');
+      return;
+    }
+    if (state.showRigGuide) { setRigGuideVisible(false); return; }
+  }
   const tag = (document.activeElement?.tagName || '').toLowerCase();
   if (tag === 'input' || tag === 'select' || tag === 'textarea') return;
   const k = e.key.toLowerCase();
@@ -1812,7 +2003,17 @@ window.addEventListener('keydown', (e) => {
 });
 
 
-initStageHooks({ setBusy, startPolling });
+initStageHooks({
+  setBusy,
+  startPolling,
+  onEnterStage: () => {
+    if (state.showRigGuide) setRigGuideVisible(false);
+    clearWeightHeatmap();
+    $('light-popover')?.classList.add('hidden');
+    $('btn-light-panel')?.classList.remove('active');
+  },
+  onExitStage: () => updateTopbarForModel(state.selectedModel),
+});
 
 // ---------------- Boot ----------------
 syncClipsForPreset($('rig-preset')?.value || 'biped', false);

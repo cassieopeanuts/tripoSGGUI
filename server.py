@@ -515,6 +515,7 @@ def _build_model_summary(model_id: str) -> Optional[Dict[str, Any]]:
         "animated_stats": animated_stats,
         "rig": meta.get("rig"),
         "animations": meta.get("animations"),
+        "stage": meta.get("stage"),
         "params": meta.get("params") or {},
         "urls": urls,
     }

@@ -1,12 +1,22 @@
-# TripoSG Studio (`tripoSGGUI`) — v1.2.0
+# TripoSG Studio (`tripoSGGUI`) — v1.2.1
 
 A **100% offline, MIT-licensed, cross-GPU / cross-OS** local web GUI for turning **concept images (Front + optional Back / Left / Right / Top + dual Normal maps)** into textured, rigged, animated, and stage-assembled **game-ready `.glb` assets** using **[TripoSG](https://github.com/VAST-AI-Research/TripoSG)** + **Blender 4.2+/5.x** + **Three.js**.
 
 No subscriptions, no cloud credits, no CDN requests, no non-commercial weights.
 
-![TripoSG Studio v1.2.0](docs/screenshot_studio.png)
+![TripoSG Studio v1.2.1](docs/screenshot_studio.png)
 
 ---
+
+## What's New in v1.2.1
+
+- **Explicit `[Create | Stage]` Mode Switcher** in the topbar so you can always jump cleanly between single-asset generation and multi-model assembly — no more morphing button or dead dimmed controls.
+- **`+ New Model` & Global Drag-and-Drop:** start a fresh model anytime via `+ New` / `+ New Model` (exits Stage, resets all 7 concept slots, clears Rig Guide/heatmap, restores a valid `Asset Type`), or drop a Front image anywhere on the window.
+- **`Stage Assembly` Asset Inspector:** clicking an exported combined `STAGE` GLB in the library shows a dedicated inspector banner (`Open in Stage` + `+ New Model`) instead of locking the single-model form. On boot/delete, the studio auto-selects the newest single model.
+- **Always-Visible GPU VRAM Control** next to the hardware pill (`VRAM Free` / `Unload GPU` / `GPU Busy`).
+- **Strict Stage Mode / Rig Guide Isolation:** prevents `Rig Guide` pointer/heatmap capture and `SkeletonHelper` (`Bones`) / `#rig-toolbar` from leaking into Stage Mode; clears Weight Heatmap cleanly on `pointerleave` / `pointerup`; keeps the entire Stage toolbar on one row at `1440px`.
+- **In-App Styled Modals & Polish:** replaced blocking browser `prompt()`/`confirm()` with styled `Rename` and `Delete` modals (`Escape` closes any modal, popover, or Rig Guide); fixed `?b` / `1 clips` labels, `NORMAL F/B` badge spacing, `.card-sub` clipping in the library strip, and auto-hide for finished job drawers.
+- **Expanded E2E Smoke Suite:** `tests/smoke_ui.mjs` now verifies topbar layout at `1920/1440/1280`, `VRAM Free`, `Mask Preview`, modals + `Escape`, `Stage Assembly` inspector, `+ New Model`, `Rig Guide` + heatmap, Stage isolation, Undo/Redo, and return to `Create`.
 
 ## What's New in v1.2.0
 
@@ -16,7 +26,7 @@ No subscriptions, no cloud credits, no CDN requests, no non-commercial weights.
 - **Rig Guide Weight Heatmap** — hover or drag any joint dot to inspect **exact baked vertex weights** on rigged meshes (or fast pre-rig capsule estimates on `Baked` / `Raw` meshes).
 - **4 New FPS Hand Grip Clips** (`Grip_Pistol`, `Grip_Sword`, `Grip_Torch`, `Grip_TwoHanded`) + refined procedural `Attack` / `Hit` / `Death` arcs for quadrupeds, arachnids, winged humanoids, and serpents.
 - **Stage / Assembly Mode Upgrades** — reloadable **`*.stage.json` Save / Load Scene**, **`GripSocket` Offset Presets** (`Sword Hilt`, `Torch`, `Pistol`, `Flask / Potion`), **`Ctrl+Z` / `Ctrl+Y` Undo / Redo** (for both Stage transforms and Rig Guide joint edits), automatic `Scene Name` reset after export, and inline library card **Rename (`✎`)**.
-- **Automated `tests/` Suite** — 15 stdlib `unittest` checks covering white/chroma-key/neutral masking, white-bone regression, hole-fill, Auto PBR metal/wood separation, `2×3` hex atlas, rig presets, FPS grips, and optional local GLB socket verification.
+- **Automated `tests/` Suite** — 17 stdlib `unittest` checks covering white/chroma-key/neutral masking, white-bone regression, hole-fill, Auto PBR metal/wood separation, `2×3` hex atlas, rig presets, FPS grips, and optional local GLB bone/socket/axis verification.
 
 ---
 
@@ -74,12 +84,12 @@ Exports multi-clip **`animated.glb`** (Blender slotted Actions + NLA tracks):
 - **Game Pack (`.zip`):** LOD0 / LOD1 / LOD2 + convex hull collider (`-convcolonly`) + textures + `manifest.json`.
 - **Mirror `L ↔ R`:** creates a properly mirrored Left/Right copy (renaming bones & preserving rigs/animations).
 - **Batch Queue:** sequential generation of up to 40 images with shared sidebar settings.
-- **Library Management:** inline **Rename (`✎`)**, **Delete (`×`)**, `Atlas PNG` inspector (`Albedo / Normal / Roughness / Metallic`).
+- **Library Management:** inline **Rename (`✎`)** and **Delete (`×`)** via styled in-app modals, `STAGE` / `ANIM` / `RIG` badges, `+ New Model` button, and `Atlas PNG` inspector (`Albedo / Normal / Roughness / Metallic`).
 
 ![Stage / Assembly Mode — FPS Dual Hands](docs/screenshot_stage.png)
 
 ### 5. Local Persistent Worker & Viewport
-- **Warm GPU Worker** (`worker.py`) keeps TripoSG weights warm in `fp16` across runs with live progress, **`Cancel`**, and **`Unload GPU`**.
+- **Warm GPU Worker** (`worker.py`) keeps TripoSG weights warm in `fp16` across runs with live progress, **`Cancel`**, and always-visible **`VRAM Free` / `Unload GPU` / `GPU Busy`** status.
 - **5 Lighting Presets** (`Studio 3-Point`, `Outdoor Daylight`, `Flat Albedo`, `Dramatic Rim`, `Warm Key / Night`) + `Lights` popover (`Key Intensity`, `Light Orbit 0°–360°`, `Fill / Ambient`, `Backdrop`, `Grid`).
 - **Single-Instance Server** with exclusive port binding on Windows and `--replace` graceful handoff.
 
@@ -131,7 +141,7 @@ Open **`http://127.0.0.1:8765`** in your browser.
 
 ```bash
 python -m unittest discover -s tests -v
-# Optional live UI smoke check (Playwright):
+# Optional live UI E2E smoke check (Playwright):
 node tests/smoke_ui.mjs http://127.0.0.1:8765
 ```
 *(Set `TRIPOSG_OUTPUT_DIR` to additionally run the optional real-GLB bone/socket/axis integration checks.)*

@@ -950,6 +950,7 @@ window.__triposgActiveHeatmapBone = () => state.heatmapBone;
 window.__triposgShowBoneHeatmap = (boneName) => showWeightHeatmapForBone(boneName);
 
 canvas.addEventListener('pointermove', (evt) => {
+  if (state.stageMode) return;
   if (guideDragHandle && guideBBox) {
     const rect = canvas.getBoundingClientRect();
     guidePointerNdc.x = ((evt.clientX - rect.left) / rect.width) * 2 - 1;
@@ -999,7 +1000,7 @@ canvas.addEventListener('pointermove', (evt) => {
 });
 
 canvas.addEventListener('pointerdown', (evt) => {
-  if (evt.button !== 0 || !state.showRigGuide || !guideHitMeshes.length) return;
+  if (evt.button !== 0 || state.stageMode || !state.showRigGuide || !guideHitMeshes.length) return;
   const h = _pickGuideHandle(evt);
   if (!h) return;
   evt.stopPropagation();
@@ -1022,7 +1023,19 @@ window.addEventListener('pointerup', (evt) => {
   guideDragHandle = null;
   controls.enabled = true;
   canvas.style.cursor = '';
+  clearWeightHeatmap();
   updateRigGuide();
+});
+
+canvas.addEventListener('pointerleave', () => {
+  if (guideDragHandle) return;
+  if (guideHoverHandle) {
+    guideHoverHandle.dotMesh.scale.setScalar(1.0);
+    guideHoverHandle = null;
+  }
+  canvas.style.cursor = '';
+  if (state.heatmapBone) clearWeightHeatmap();
+  updateRigGuideHud();
 });
 
 canvas.addEventListener('contextmenu', (evt) => {
@@ -1046,13 +1059,31 @@ canvas.addEventListener('contextmenu', (evt) => {
 });
 
 function setRigGuideVisible(on) {
+  if (on && state.selectedModel?.mode === 'stage') {
+    toast('Rig Guide is disabled for combined Stage assemblies', 'err');
+    on = false;
+  }
   state.showRigGuide = !!on;
   const btn = $('btn-rig-guide');
   if (btn) btn.classList.toggle('active', state.showRigGuide);
-  if (state.showRigGuide) updateRigGuide();
-  else {
+  if (state.showRigGuide) {
+    // Pause moving clips & hide overlapping SkeletonHelper so Rig Guide dots sit accurately on the mesh
+    if (state.mixer && state.activeAction) {
+      state.animPlaying = false;
+      state.activeAction.time = 0;
+      state.mixer.update(0);
+      const playBtn = $('btn-anim-play');
+      if (playBtn) {
+        playBtn.textContent = 'Play';
+        playBtn.classList.remove('active');
+      }
+    }
+    if (state.skeletonHelper) state.skeletonHelper.visible = false;
+    updateRigGuide();
+  } else {
     clearWeightHeatmap();
     rigGuideGroup.visible = false;
+    if (state.skeletonHelper) state.skeletonHelper.visible = state.showSkeleton && !state.stageMode;
     updateRigGuideHud();
   }
 }
