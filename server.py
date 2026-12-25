@@ -74,14 +74,14 @@ from animator import DEFAULT_CLIPS as ANIM_DEFAULT_CLIPS, VALID_CLIPS as ANIM_VA
 from baker import optimize_glb, project_bake
 
 SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,96}$")
-ALLOWED_KEYS = {"baked", "raw", "rigged", "animated", "front", "back", "left", "right", "normal", "normal_back", "atlas", "normal_atlas", "roughness_atlas", "gamepack"}
+ALLOWED_KEYS = {"baked", "raw", "rigged", "animated", "front", "back", "left", "right", "top", "normal", "normal_back", "atlas", "normal_atlas", "roughness_atlas", "metallic_atlas", "gamepack"}
 VALID_STYLES = ("pbr_clean", "hd_sculpt", "stylized", "lowpoly_flat", "ps1_retro", "pixel_3d")
 
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 from rigging import VALID_PRESETS as RIG_PRESETS, VALID_RIG_MODES as RIG_MODES, rig_mesh
 from animator import DEFAULT_CLIPS as ANIM_DEFAULT_CLIPS, VALID_CLIPS as ANIM_VALID_CLIPS, animate_mesh
-from baker import optimize_glb, project_bake
+from baker import _extract_fg_mask, optimize_glb, project_bake
 from exporter import export_game_pack, export_stage_scene, mirror_model_folder
 
 BATCH_LOCK = threading.Lock()
@@ -434,11 +434,13 @@ def _resolve_model_entry(model_id: str) -> Optional[Tuple[Path, Dict[str, Option
         "back": d / "back.png",
         "left": d / "left.png",
         "right": d / "right.png",
+        "top": d / "top.png",
         "normal": d / "normal.png",
         "normal_back": d / "normal_back.png",
         "atlas": d / "atlas.png",
         "normal_atlas": d / "normal_atlas.png",
         "roughness_atlas": d / "roughness_atlas.png",
+        "metallic_atlas": d / "metallic_atlas.png",
         "gamepack": d / "gamepack.zip",
     }
     return d, files, False
@@ -457,11 +459,13 @@ def _build_model_summary(model_id: str) -> Optional[Dict[str, Any]]:
     has_back = bool(files["back"] and files["back"].is_file())
     has_left = bool(files["left"] and files["left"].is_file())
     has_right = bool(files["right"] and files["right"].is_file())
+    has_top = bool(files["top"] and files["top"].is_file())
     has_normal = bool(files["normal"] and files["normal"].is_file())
     has_normal_back = bool(files["normal_back"] and files["normal_back"].is_file())
     has_atlas = bool(files["atlas"] and files["atlas"].is_file())
     has_normal_atlas = bool(files["normal_atlas"] and files["normal_atlas"].is_file())
     has_roughness_atlas = bool(files["roughness_atlas"] and files["roughness_atlas"].is_file())
+    has_metallic_atlas = bool(files["metallic_atlas"] and files["metallic_atlas"].is_file())
 
     meta: Dict[str, Any] = {}
     meta_path = folder / "meta.json"
@@ -498,11 +502,13 @@ def _build_model_summary(model_id: str) -> Optional[Dict[str, Any]]:
         "has_back": has_back,
         "has_left": has_left,
         "has_right": has_right,
+        "has_top": has_top,
         "has_normal": has_normal,
         "has_normal_back": has_normal_back,
         "has_atlas": has_atlas,
         "has_normal_atlas": has_normal_atlas,
         "has_roughness_atlas": has_roughness_atlas,
+        "has_metallic_atlas": has_metallic_atlas,
         "stats": stats,
         "raw_stats": raw_stats,
         "rigged_stats": rigged_stats,
@@ -592,6 +598,7 @@ def _run_generate_job(model_id: str, folder: Path, cfg: Dict[str, Any]) -> None:
         back_png = folder / "back.png"
         left_png = folder / "left.png"
         right_png = folder / "right.png"
+        top_png = folder / "top.png"
         normal_png = folder / "normal.png"
         normal_back_png = folder / "normal_back.png"
         raw_glb = folder / "raw_triposg.glb"
@@ -599,6 +606,7 @@ def _run_generate_job(model_id: str, folder: Path, cfg: Dict[str, Any]) -> None:
         atlas_png = folder / "atlas.png"
         normal_atlas_png = folder / "normal_atlas.png"
         roughness_atlas_png = folder / "roughness_atlas.png"
+        metallic_atlas_png = folder / "metallic_atlas.png"
         rigged_glb = folder / "rigged.glb"
         anim_glb = folder / "animated.glb"
 
@@ -696,6 +704,11 @@ def _run_generate_job(model_id: str, folder: Path, cfg: Dict[str, Any]) -> None:
                     roughness_atlas_png.unlink()
                 except Exception:
                     pass
+            if not cfg.get("auto_pbr") and metallic_atlas_png.is_file():
+                try:
+                    metallic_atlas_png.unlink()
+                except Exception:
+                    pass
             project_bake(
                 input_glb=raw_glb,
                 front_path=front_png,
@@ -703,6 +716,7 @@ def _run_generate_job(model_id: str, folder: Path, cfg: Dict[str, Any]) -> None:
                 back_path=back_png if back_png.is_file() else None,
                 left_path=left_png if left_png.is_file() else None,
                 right_path=right_png if right_png.is_file() else None,
+                top_path=top_png if top_png.is_file() else None,
                 normal_path=normal_png if normal_png.is_file() else None,
                 normal_back_path=normal_back_png if normal_back_png.is_file() else None,
                 normal_mode=str(cfg.get("normal_mode", "project")),
@@ -710,6 +724,7 @@ def _run_generate_job(model_id: str, folder: Path, cfg: Dict[str, Any]) -> None:
                 auto_pbr=bool(cfg.get("auto_pbr", False)),
                 out_normal_atlas=normal_atlas_png if (normal_png.is_file() or normal_back_png.is_file() or cfg.get("auto_pbr")) else None,
                 out_roughness_atlas=roughness_atlas_png if cfg.get("auto_pbr") else None,
+                out_metallic_atlas=metallic_atlas_png if cfg.get("auto_pbr") else None,
                 out_atlas=atlas_png,
                 target_faces=int(cfg.get("target_faces", 8000)),
                 target_height=float(cfg.get("target_height", 1.75)),
@@ -722,6 +737,9 @@ def _run_generate_job(model_id: str, folder: Path, cfg: Dict[str, Any]) -> None:
                 ps1=bool(cfg.get("ps1", False)),
                 style=str(cfg.get("visual_style", "ps1_retro" if cfg.get("ps1") else "pbr_clean")),
                 optimize=bool(cfg.get("optimize", False)),
+                remove_holes=bool(cfg.get("remove_holes", True)),
+                erode_px=int(cfg.get("erode_px", 2)),
+                hole_fill=str(cfg.get("hole_fill", "voronoi")),
                 on_line=_append_log,
                 on_proc=_set_active_proc,
             )
@@ -831,6 +849,7 @@ def _run_rebake_job(model_id: str, folder: Path, cfg: Dict[str, Any]) -> None:
         back_png = folder / "back.png"
         left_png = folder / "left.png"
         right_png = folder / "right.png"
+        top_png = folder / "top.png"
         normal_png = folder / "normal.png"
         normal_back_png = folder / "normal_back.png"
         raw_glb = folder / "raw_triposg.glb"
@@ -838,6 +857,7 @@ def _run_rebake_job(model_id: str, folder: Path, cfg: Dict[str, Any]) -> None:
         atlas_png = folder / "atlas.png"
         normal_atlas_png = folder / "normal_atlas.png"
         roughness_atlas_png = folder / "roughness_atlas.png"
+        metallic_atlas_png = folder / "metallic_atlas.png"
 
         if not raw_glb.is_file() or not front_png.is_file():
             raise RuntimeError("Missing raw_triposg.glb or front.png for re-bake.")
@@ -852,6 +872,11 @@ def _run_rebake_job(model_id: str, folder: Path, cfg: Dict[str, Any]) -> None:
                 roughness_atlas_png.unlink()
             except Exception:
                 pass
+        if not cfg.get("auto_pbr") and metallic_atlas_png.is_file():
+            try:
+                metallic_atlas_png.unlink()
+            except Exception:
+                pass
 
         _set_job(stage="Re-baking atlas & decimation (Blender)...", progress=25)
         project_bake(
@@ -861,6 +886,7 @@ def _run_rebake_job(model_id: str, folder: Path, cfg: Dict[str, Any]) -> None:
             back_path=back_png if back_png.is_file() else None,
             left_path=left_png if left_png.is_file() else None,
             right_path=right_png if right_png.is_file() else None,
+            top_path=top_png if top_png.is_file() else None,
             normal_path=normal_png if normal_png.is_file() else None,
             normal_back_path=normal_back_png if normal_back_png.is_file() else None,
             normal_mode=str(cfg.get("normal_mode", "project")),
@@ -868,6 +894,7 @@ def _run_rebake_job(model_id: str, folder: Path, cfg: Dict[str, Any]) -> None:
             auto_pbr=bool(cfg.get("auto_pbr", False)),
             out_normal_atlas=normal_atlas_png if (normal_png.is_file() or normal_back_png.is_file() or cfg.get("auto_pbr")) else None,
             out_roughness_atlas=roughness_atlas_png if cfg.get("auto_pbr") else None,
+            out_metallic_atlas=metallic_atlas_png if cfg.get("auto_pbr") else None,
             out_atlas=atlas_png,
             target_faces=int(cfg.get("target_faces", 8000)),
             target_height=float(cfg.get("target_height", 1.75)),
@@ -880,6 +907,9 @@ def _run_rebake_job(model_id: str, folder: Path, cfg: Dict[str, Any]) -> None:
             ps1=bool(cfg.get("ps1", False)),
             style=str(cfg.get("visual_style", "ps1_retro" if cfg.get("ps1") else "pbr_clean")),
             optimize=bool(cfg.get("optimize", False)),
+            remove_holes=bool(cfg.get("remove_holes", True)),
+            erode_px=int(cfg.get("erode_px", 2)),
+            hole_fill=str(cfg.get("hole_fill", "voronoi")),
             on_line=_append_log,
             on_proc=_set_active_proc,
         )
@@ -1188,6 +1218,95 @@ class StudioHandler(BaseHTTPRequestHandler):
             self._send_json({"error": f"Invalid JSON body: {e}"}, 400)
             return
 
+        if path == "/api/mask-preview":
+            import tempfile as _tf
+            import numpy as _np
+            from PIL import Image as _Image
+
+            remove_holes = bool(body.get("remove_holes", True))
+            erode_px = max(0, min(3, int(body.get("erode_px", 2))))
+            img_data = body.get("image_data_url")
+            model_id = str(body.get("model_id") or "")
+            slot = str(body.get("slot") or "front")
+            if slot not in ("front", "back", "left", "right", "top"):
+                self._send_json({"error": "Invalid slot."}, 400)
+                return
+
+            tmp_file = None
+            src_path: Optional[Path] = None
+            try:
+                if img_data:
+                    tf = _tf.NamedTemporaryFile(prefix="triposg_mprev_", suffix=".png", delete=False)
+                    tmp_file = Path(tf.name)
+                    tf.close()
+                    _decode_data_url_to_png(str(img_data), tmp_file)
+                    src_path = tmp_file
+                elif model_id:
+                    resolved = _resolve_model_entry(model_id)
+                    if not resolved:
+                        self._send_json({"error": "Model not found."}, 404)
+                        return
+                    fp = resolved[1].get(slot)
+                    if not fp or not fp.is_file():
+                        self._send_json({"error": f"Slot '{slot}' has no image."}, 404)
+                        return
+                    src_path = fp
+                else:
+                    self._send_json({"error": "Provide image_data_url or model_id+slot."}, 400)
+                    return
+
+                rgb, fg, info = _extract_fg_mask(src_path, remove_holes=remove_holes, erode_px=erode_px, return_info=True)
+                h, w = rgb.shape[:2]
+                max_dim = 512
+                if max(h, w) > max_dim:
+                    sc = max_dim / float(max(h, w))
+                    nw, nh = max(1, int(round(w * sc))), max(1, int(round(h * sc)))
+                    rgb_s = _np.asarray(_Image.fromarray(rgb, mode="RGB").resize((nw, nh), _Image.Resampling.BILINEAR))
+                    fg_s = _np.asarray(_Image.fromarray((fg.astype(_np.uint8) * 255), mode="L").resize((nw, nh), _Image.Resampling.NEAREST)) > 127
+                else:
+                    rgb_s, fg_s = rgb, fg
+                if remove_holes:
+                    _, fg_nh = _extract_fg_mask(src_path, remove_holes=False, erode_px=erode_px)
+                    if fg_nh.shape != fg_s.shape:
+                        fg_nh_s = _np.asarray(_Image.fromarray((fg_nh.astype(_np.uint8) * 255), mode="L").resize((fg_s.shape[1], fg_s.shape[0]), _Image.Resampling.NEAREST)) > 127
+                    else:
+                        fg_nh_s = fg_nh
+                    hole_mask = fg_nh_s & (~fg_s)
+                else:
+                    hole_mask = _np.zeros_like(fg_s)
+
+                outer_bg = (~fg_s) & (~hole_mask)
+                overlay = rgb_s.astype(_np.float32).copy()
+                yy, xx = _np.mgrid[:overlay.shape[0], :overlay.shape[1]]
+                chk = (((xx // 8) + (yy // 8)) % 2).astype(_np.float32)
+                bg_tint = _np.where(chk[..., None] > 0.5, _np.array([150.0, 28.0, 42.0]), _np.array([85.0, 16.0, 28.0]))
+                overlay[outer_bg] = overlay[outer_bg] * 0.28 + bg_tint[outer_bg] * 0.72
+                overlay[hole_mask] = overlay[hole_mask] * 0.15 + _np.array([255.0, 40.0, 220.0]) * 0.85
+                overlay_u8 = _np.clip(overlay, 0, 255).astype(_np.uint8)
+                mask_u8 = _np.where(fg_s, 255, 0).astype(_np.uint8)
+
+                def _to_data_url(pil_img) -> str:
+                    buf = io.BytesIO()
+                    pil_img.save(buf, format="PNG")
+                    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+                self._send_json({
+                    **info,
+                    "width": int(w),
+                    "height": int(h),
+                    "mask_data_url": _to_data_url(_Image.fromarray(mask_u8, mode="L")),
+                    "overlay_data_url": _to_data_url(_Image.fromarray(overlay_u8, mode="RGB")),
+                })
+            except Exception as e:
+                self._send_json({"error": f"Mask preview failed: {e}"}, 500)
+            finally:
+                if tmp_file and tmp_file.is_file():
+                    try:
+                        tmp_file.unlink()
+                    except Exception:
+                        pass
+            return
+
         if path == "/api/generate":
             if _is_job_running():
                 self._send_json({"error": "Another job is already running."}, 409)
@@ -1201,7 +1320,7 @@ class StudioHandler(BaseHTTPRequestHandler):
             folder.mkdir(parents=True, exist_ok=True)
             try:
                 _decode_data_url_to_png(body["front_data_url"], folder / "front.png")
-                for slot in ("back", "left", "right", "normal", "normal_back"):
+                for slot in ("back", "left", "right", "top", "normal", "normal_back"):
                     if body.get(f"{slot}_data_url"):
                         _decode_data_url_to_png(body[f"{slot}_data_url"], folder / f"{slot}.png")
             except Exception as e:
@@ -1252,6 +1371,9 @@ class StudioHandler(BaseHTTPRequestHandler):
                 "normal_mode": normal_mode,
                 "normal_strength": normal_strength,
                 "auto_pbr": auto_pbr,
+                "remove_holes": bool(body.get("remove_holes", True)),
+                "erode_px": max(0, min(3, int(body.get("erode_px", 2)))),
+                "hole_fill": "inpaint" if str(body.get("hole_fill", "voronoi")).lower() == "inpaint" else "voronoi",
                 "bg_remove": str(body.get("bg_remove", "auto")) if str(body.get("bg_remove", "auto")) in ("auto", "rembg", "none") else "auto",
                 "front_axis": front_axis,
                 "optimize": bool(body.get("optimize", False)),
@@ -1345,7 +1467,7 @@ class StudioHandler(BaseHTTPRequestHandler):
             try:
                 if body.get("front_data_url"):
                     _decode_data_url_to_png(body["front_data_url"], folder / "front.png")
-                for slot in ("back", "left", "right", "normal", "normal_back"):
+                for slot in ("back", "left", "right", "top", "normal", "normal_back"):
                     if body.get(f"clear_{slot}") and (folder / f"{slot}.png").is_file():
                         (folder / f"{slot}.png").unlink()
                     elif body.get(f"{slot}_data_url"):
@@ -1394,6 +1516,9 @@ class StudioHandler(BaseHTTPRequestHandler):
                 "normal_mode": normal_mode,
                 "normal_strength": normal_strength,
                 "auto_pbr": auto_pbr,
+                "remove_holes": bool(body.get("remove_holes", True)),
+                "erode_px": max(0, min(3, int(body.get("erode_px", 2)))),
+                "hole_fill": "inpaint" if str(body.get("hole_fill", "voronoi")).lower() == "inpaint" else "voronoi",
                 "bg_remove": str(body.get("bg_remove", "auto")),
                 "front_axis": front_axis,
                 "optimize": bool(body.get("optimize", False)),
@@ -1664,6 +1789,9 @@ class StudioHandler(BaseHTTPRequestHandler):
                         "normal_mode": "project",
                         "normal_strength": 1.0,
                         "auto_pbr": bool(settings.get("auto_pbr", False)),
+                        "remove_holes": bool(settings.get("remove_holes", True)),
+                        "erode_px": max(0, min(3, int(settings.get("erode_px", 2)))),
+                        "hole_fill": "inpaint" if str(settings.get("hole_fill", "voronoi")).lower() == "inpaint" else "voronoi",
                         "bg_remove": str(settings.get("bg_remove", "auto")),
                         "front_axis": str(settings.get("front_axis", "-y")),
                         "optimize": bool(settings.get("optimize", False)),
@@ -1849,6 +1977,23 @@ class StudioHandler(BaseHTTPRequestHandler):
                 return
             _open_folder_cross_os(resolved[0])
             self._send_json({"ok": True, "path": str(resolved[0])})
+            return
+
+        if path == "/api/rename":
+            model_id = str(body.get("model_id") or "")
+            new_name = str(body.get("name") or "").strip()
+            if not new_name:
+                self._send_json({"error": "Name cannot be empty."}, 400)
+                return
+            if len(new_name) > 80:
+                new_name = new_name[:80].strip()
+            resolved = _resolve_model_entry(model_id)
+            if not resolved:
+                self._send_json({"error": "Model not found."}, 404)
+                return
+            folder, _files, _builtin = resolved
+            _update_meta_field(folder, "name", new_name)
+            self._send_json({"ok": True, "model_id": model_id, "name": new_name})
             return
 
         if path == "/api/delete":

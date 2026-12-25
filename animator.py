@@ -50,6 +50,10 @@ VALID_CLIPS = (
     "Hand_Idle",
     "Grip_Handle",
     "Grip_Trigger",
+    "Grip_Pistol",
+    "Grip_Sword",
+    "Grip_Torch",
+    "Grip_TwoHanded",
     "Fist",
     "Open_Spread",
     "Point",
@@ -798,6 +802,58 @@ def clip_pose(name, u):
             "Thumb": (0.26, 0.32, 0.20),
         }, thumb_opp=0.44, wrist_flex=-0.04 * trig_pull)
 
+    elif name == "Grip_Pistol" and has_hand:
+        # Tight 3-finger pistol hold, index squeezes trigger with slight crisp wrist recoil kick
+        trig = max(0.0, math.sin(u * math.pi))
+        pull = _smoothstep(max(0.0, (trig - 0.12) / 0.65)) if u < 0.55 else _smoothstep(max(0.0, (1.0 - u) / 0.45))
+        kick = math.exp(-((u - 0.46) ** 2) / 0.008)
+        mat_rots = _hand_pose_mats({
+            "Index": (0.24 + 0.48 * pull, 0.34 + 0.56 * pull, 0.18 + 0.34 * pull),
+            "Middle": (1.08, 1.16, 0.78),
+            "Ring": (1.12, 1.18, 0.82),
+            "Pinky": (1.16, 1.20, 0.84),
+            "Thumb": (0.18, 0.24, 0.14),
+        }, thumb_opp=0.52, wrist_flex=0.14 * kick - 0.04 * pull)
+        root.y = 0.025 * rig_h * kick
+        root.z = 0.018 * rig_h * kick
+
+    elif name == "Grip_Sword" and has_hand:
+        # Sabre/longsword grip: index & middle anchored tight, pinky slightly looser, thumb braced high
+        br = 0.5 + 0.5 * s
+        k = _smoothstep(min(1.0, u / 0.25)) if u < 0.78 else _smoothstep((1.0 - u) / 0.22)
+        mat_rots = _hand_pose_mats({
+            "Index": (1.04 * k, 1.12 * k, 0.76 * k),
+            "Middle": (1.08 * k, 1.16 * k, 0.80 * k),
+            "Ring": (0.98 * k, 1.06 * k, 0.72 * k),
+            "Pinky": (0.92 * k, 0.98 * k, 0.66 * k),
+            "Thumb": (0.34 * k, 0.44 * k, 0.28 * k),
+        }, thumb_opp=0.56 * k, wrist_flex=-0.08 * k + 0.04 * br)
+        root.z = 0.012 * rig_h * math.sin(w)
+
+    elif name == "Grip_Torch" and has_hand:
+        # Upright torch shaft grip: thumb locks across index/middle, gentle flame-carry sway
+        sway = math.sin(w)
+        mat_rots = _hand_pose_mats({
+            "Index": (0.96, 1.02, 0.68),
+            "Middle": (1.00, 1.06, 0.72),
+            "Ring": (1.02, 1.08, 0.74),
+            "Pinky": (1.04, 1.08, 0.74),
+            "Thumb": (0.42, 0.54, 0.36),
+        }, thumb_opp=0.62, wrist_flex=0.10 + sway * 0.04)
+        root.z = 0.016 * rig_h * math.sin(w)
+
+    elif name == "Grip_TwoHanded" and has_hand:
+        # Supportive forend / greatsword crossguard cradle: open curved palm shelf with thumb braced out
+        br = 0.5 + 0.5 * s
+        k = _smoothstep(min(1.0, u / 0.28)) if u < 0.76 else _smoothstep((1.0 - u) / 0.24)
+        mat_rots = _hand_pose_mats({
+            "Index": (0.58 * k, 0.66 * k, 0.42 * k),
+            "Middle": (0.64 * k, 0.72 * k, 0.46 * k),
+            "Ring": (0.68 * k, 0.76 * k, 0.48 * k),
+            "Pinky": (0.72 * k, 0.78 * k, 0.50 * k),
+            "Thumb": (0.20 * k, 0.26 * k, 0.16 * k),
+        }, thumb_opp=0.28 * k, spread=0.06 * k, wrist_flex=0.12 * k + 0.025 * br)
+
     elif name == "Fist" and has_hand:
         k = _smoothstep(min(1.0, u / 0.32)) if u < 0.72 else _smoothstep((1.0 - u) / 0.28)
         mat_rots = _hand_pose_mats({
@@ -946,22 +1002,93 @@ def clip_pose(name, u):
                 rots[f"Spine{i}"] = (0.0, 0.0, math.sin(w - i * 0.55) * 0.38)
 
     elif name == "Attack":
-        if has_biped or has_arms:
+        if has_quad:
+            # Coil back -> pounce bite forward -> settle
+            if u < 0.30:
+                k = _smoothstep(u / 0.30)
+                rots["Hips"] = (-0.22 * k, 0.0, 0.0)
+                rots["Chest"] = (-0.18 * k, 0.0, 0.0)
+                rots["Neck"] = (-0.16 * k, 0.0, 0.0)
+                rots["Head"] = (0.14 * k, 0.0, 0.0)
+                rots["FrontLeftLeg1"] = (-0.45 * k, 0.0, 0.0)
+                rots["FrontRightLeg1"] = (-0.45 * k, 0.0, 0.0)
+                rots["BackLeftLeg1"] = (0.32 * k, 0.0, 0.0)
+                rots["BackRightLeg1"] = (0.32 * k, 0.0, 0.0)
+                root.y = 0.05 * rig_h * k
+                root.z = -0.04 * rig_h * k
+            elif u < 0.58:
+                k = _smoothstep((u - 0.30) / 0.28)
+                rots["Hips"] = (_lerp(-0.22, 0.24, k), 0.0, 0.0)
+                rots["Chest"] = (_lerp(-0.18, 0.22, k), 0.0, 0.0)
+                rots["Neck"] = (_lerp(-0.16, 0.28, k), 0.0, 0.0)
+                rots["Head"] = (_lerp(0.14, -0.18, k), 0.0, 0.0)
+                rots["FrontLeftLeg1"] = (_lerp(-0.45, -0.92, k), 0.0, 0.0)
+                rots["FrontLeftLeg2"] = (0.55 * k, 0.0, 0.0)
+                rots["FrontRightLeg1"] = (_lerp(-0.45, -0.78, k), 0.0, 0.0)
+                rots["FrontRightLeg2"] = (0.42 * k, 0.0, 0.0)
+                rots["BackLeftLeg1"] = (_lerp(0.32, 0.62, k), 0.0, 0.0)
+                rots["BackRightLeg1"] = (_lerp(0.32, 0.62, k), 0.0, 0.0)
+                root.y = _lerp(0.05, -0.10, k) * rig_h
+                root.z = _lerp(-0.04, 0.08, k) * rig_h
+            else:
+                k = _smoothstep((u - 0.58) / 0.42)
+                rots["Hips"] = (0.24 * (1.0 - k), 0.0, 0.0)
+                rots["Chest"] = (0.22 * (1.0 - k), 0.0, 0.0)
+                rots["Neck"] = (0.28 * (1.0 - k), 0.0, 0.0)
+                rots["Head"] = (-0.18 * (1.0 - k), 0.0, 0.0)
+                rots["FrontLeftLeg1"] = (-0.92 * (1.0 - k), 0.0, 0.0)
+                rots["FrontRightLeg1"] = (-0.78 * (1.0 - k), 0.0, 0.0)
+                rots["BackLeftLeg1"] = (0.62 * (1.0 - k), 0.0, 0.0)
+                rots["BackRightLeg1"] = (0.62 * (1.0 - k), 0.0, 0.0)
+                root.y = -0.10 * rig_h * (1.0 - k)
+                root.z = 0.08 * rig_h * (1.0 - k)
+            if has_tail:
+                for i in range(1, 5):
+                    if f"Tail{i}" in bone_names:
+                        rots[f"Tail{i}"] = (math.sin(u * math.pi * 2.0 - i * 0.5) * 0.16, 0.0, math.sin(u * math.pi * 2.0) * 0.24)
+        elif has_arachnid:
+            # Rear front legs high defensively -> downward fang lunge
+            rear = _smoothstep(min(1.0, u / 0.35)) if u < 0.45 else _smoothstep(max(0.0, (1.0 - u) / 0.55))
+            strike = math.exp(-((u - 0.56) ** 2) / 0.012)
+            rots["Hips"] = (-0.18 * rear + 0.24 * strike, 0.0, 0.0)
+            rots["Abdomen1"] = (0.20 * rear - 0.15 * strike, 0.0, 0.0)
+            for pfx, sgn in (("Left", 1.0), ("Right", -1.0)):
+                rots[f"{pfx}Leg1A"] = (-0.52 * strike, sgn * 0.65 * rear, -sgn * 0.28 * rear)
+                rots[f"{pfx}Leg1B"] = (0.0, -sgn * 0.35 * rear + sgn * 0.22 * strike, 0.0)
+                rots[f"{pfx}Leg2A"] = (-0.30 * strike, sgn * 0.42 * rear, -sgn * 0.16 * rear)
+            root.y = (0.04 * rear - 0.09 * strike) * rig_h
+            root.z = (0.04 * rear - 0.02 * strike) * rig_h
+        elif has_biped or has_arms:
             rots, root = _eval_pose_table(_ATTACK_KF, u, cyclic=False)
+            if has_wings:
+                flare = math.sin(u * math.pi)
+                for i in range(1, 4):
+                    rots[f"LeftWing{i}"] = (0.0, flare * (0.34 - 0.06 * (i - 1)), flare * 0.16)
+                    rots[f"RightWing{i}"] = (0.0, -flare * (0.34 - 0.06 * (i - 1)), -flare * 0.16)
+            if has_tail:
+                whip = math.sin(u * math.pi * 2.0)
+                for i in range(1, 5):
+                    if f"Tail{i}" in bone_names:
+                        rots[f"Tail{i}"] = (0.08 * whip, 0.0, -whip * (0.18 + 0.06 * i))
         elif has_wings:
             swing_z = -math.sin(u * math.pi * 2.0)
             for i in range(1, 4):
-                rots[f"LeftWing{i}"] = (0.0, -swing_z * 0.35, 0.0)
-                rots[f"RightWing{i}"] = (0.0, swing_z * 0.35, 0.0)
+                rots[f"LeftWing{i}"] = (0.0, -swing_z * 0.38, 0.0)
+                rots[f"RightWing{i}"] = (0.0, swing_z * 0.38, 0.0)
         elif has_serpent:
             swing_z = math.sin(u * math.pi)
             for i in range(1, 6):
-                rots[f"Spine{i}"] = (swing_z * 0.22, 0.0, 0.0)
-            root.y = -swing_z * 0.08 * rig_h
+                rots[f"Spine{i}"] = (swing_z * 0.28, 0.0, math.sin(u * math.pi * 2.0 - i * 0.4) * 0.14)
+            root.y = -swing_z * 0.10 * rig_h
 
     elif name == "Jump":
         if has_biped:
             rots, root = _eval_pose_table(_JUMP_KF, u, cyclic=False)
+            if has_wings:
+                arc = math.sin(u * math.pi)
+                for i in range(1, 4):
+                    rots[f"LeftWing{i}"] = (0.0, arc * 0.44, 0.0)
+                    rots[f"RightWing{i}"] = (0.0, -arc * 0.44, 0.0)
         elif has_quad:
             arc = math.sin(u * math.pi)
             root.z = arc * 0.20 * rig_h
@@ -972,8 +1099,38 @@ def clip_pose(name, u):
             rots["BackRightLeg1"] = (0.55 * arc, 0.0, 0.0)
 
     elif name == "Hit":
-        if has_biped or has_arms:
+        if has_quad:
+            k = math.sin(u * math.pi)
+            rots["Hips"] = (-0.16 * k, 0.0, 0.14 * k)
+            rots["Chest"] = (-0.22 * k, 0.0, -0.18 * k)
+            rots["Head"] = (-0.28 * k, 0.0, 0.34 * k)
+            rots["FrontLeftLeg1"] = (-0.26 * k, 0.0, 0.0)
+            rots["FrontRightLeg1"] = (0.20 * k, 0.0, 0.0)
+            root.y = 0.07 * rig_h * k
+            root.z = -0.04 * rig_h * k
+        elif has_arachnid:
+            k = math.sin(u * math.pi)
+            rots["Hips"] = (-0.20 * k, 0.0, 0.16 * k)
+            rots["Abdomen1"] = (-0.22 * k, 0.0, -0.18 * k)
+            root.y = 0.06 * rig_h * k
+            root.z = -0.03 * rig_h * k
+        elif has_biped or has_arms:
             rots, root = _eval_pose_table(_HIT_KF, u, cyclic=False)
+            if has_wings:
+                k = math.sin(u * math.pi)
+                for i in range(1, 4):
+                    rots[f"LeftWing{i}"] = (0.0, -0.26 * k, 0.0)
+                    rots[f"RightWing{i}"] = (0.0, 0.26 * k, 0.0)
+            if has_tail:
+                k = math.sin(u * math.pi)
+                for i in range(1, 5):
+                    if f"Tail{i}" in bone_names:
+                        rots[f"Tail{i}"] = (-0.14 * k, 0.0, 0.18 * k)
+        elif has_serpent:
+            k = math.sin(u * math.pi)
+            for i in range(1, 6):
+                rots[f"Spine{i}"] = (-0.20 * k, 0.0, (0.24 if i % 2 == 0 else -0.14) * k)
+            root.y = 0.06 * rig_h * k
         else:
             k = math.sin(u * math.pi)
             if "Spine" in bone_names:
@@ -983,7 +1140,26 @@ def clip_pose(name, u):
             root.y = k * 0.06 * rig_h
 
     elif name == "Death":
-        if has_biped:
+        if has_quad:
+            t = _smoothstep(min(1.0, u / 0.80))
+            rots["Hips"] = (-0.18 * t, t * 1.42, 0.18 * t)
+            rots["Head"] = (0.22 * t, 0.0, -0.26 * t)
+            rots["FrontLeftLeg1"] = (-0.52 * t, 0.0, 0.0)
+            rots["FrontRightLeg1"] = (0.25 * t, 0.0, 0.0)
+            rots["BackLeftLeg1"] = (-0.42 * t, 0.0, 0.0)
+            rots["BackRightLeg1"] = (0.28 * t, 0.0, 0.0)
+            root.z = t * _death_floor_dz
+        elif has_arachnid:
+            # Classic spider death curl: roll slightly upside-down & tuck all 8 legs inward
+            t = _smoothstep(min(1.0, u / 0.82))
+            rots["Hips"] = (0.0, t * 2.95, 0.0)
+            for i in range(1, 5):
+                rots[f"LeftLeg{i}A"] = (0.0, -0.68 * t, 0.0)
+                rots[f"LeftLeg{i}B"] = (0.0, -0.82 * t, 0.0)
+                rots[f"RightLeg{i}A"] = (0.0, 0.68 * t, 0.0)
+                rots[f"RightLeg{i}B"] = (0.0, 0.82 * t, 0.0)
+            root.z = t * _death_floor_dz
+        elif has_biped:
             rots, root = _eval_pose_table(_DEATH_KF, u, cyclic=False)
         else:
             t = _smoothstep(min(1.0, u / 0.85))
@@ -1041,6 +1217,10 @@ CLIP_FRAMES = {
     "Hand_Idle": 36,
     "Grip_Handle": 24,
     "Grip_Trigger": 24,
+    "Grip_Pistol": 24,
+    "Grip_Sword": 28,
+    "Grip_Torch": 36,
+    "Grip_TwoHanded": 28,
     "Fist": 24,
     "Open_Spread": 24,
     "Point": 24,
@@ -1053,7 +1233,7 @@ CLIP_FRAMES = {
 
 
 def clip_supported(name):
-    if name in ("Hand_Idle", "Grip_Handle", "Grip_Trigger", "Fist", "Open_Spread", "Point", "Pinch"):
+    if name in ("Hand_Idle", "Grip_Handle", "Grip_Trigger", "Grip_Pistol", "Grip_Sword", "Grip_Torch", "Grip_TwoHanded", "Fist", "Open_Spread", "Point", "Pinch"):
         return has_hand
     if name in ("Talk", "Nod", "Look_Around", "Open_Wide"):
         return has_head_bust

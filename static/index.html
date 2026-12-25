@@ -50,7 +50,7 @@
       <section class="panel">
         <div class="panel-head">
           <span>Concept Views</span>
-          <span class="hint">4-view optional</span>
+          <button type="button" id="btn-mask-preview" class="mini-btn" title="Live cutout mask preview before baking">Mask Preview</button>
         </div>
         <div class="drop-grid">
           <div class="dropzone" id="drop-front" data-slot="front" tabindex="0">
@@ -106,6 +106,18 @@
           </div>
         </div>
 
+        <div class="dropzone dropzone-top" id="drop-top" data-slot="top" tabindex="0" title="Optional top-down (+Z) orthographic view for roofs, crates, carts & hollow props (switches atlas to 2×3)">
+          <input type="file" id="file-top" accept="image/*" hidden />
+          <div class="drop-tag drop-tag-opt">TOP</div>
+          <button type="button" class="drop-clear hidden" id="clear-top" title="Clear top view">×</button>
+          <img id="preview-top" class="drop-preview hidden" alt="Top preview" />
+          <div class="drop-empty" id="empty-top">
+            <div class="drop-title">Drop Top View</div>
+            <div class="drop-sub">optional roof / interior (2×3 atlas)</div>
+          </div>
+          <div class="drop-meta hidden" id="meta-top"></div>
+        </div>
+
         <div class="normal-bar">
           <div class="normal-slots">
             <div class="dropzone dropzone-normal" id="drop-normal" data-slot="normal" tabindex="0" title="Optional front tangent-space normal map (OpenGL RGB, non-color)">
@@ -147,7 +159,7 @@
             </div>
             <label class="check-row" style="font-size:11px;margin-top:1px;">
               <input id="opt-auto-pbr" type="checkbox" />
-              <span>Auto PBR <em>(Normal + Roughness)</em></span>
+              <span>Auto PBR <em>(Normal + Rough + Metal)</em></span>
             </label>
           </div>
         </div>
@@ -258,6 +270,25 @@
             </select>
           </div>
         </div>
+
+        <div class="two-col" style="align-items:end;gap:8px;">
+          <div>
+            <label class="field-label" for="hole-fill">Hole / Edge Fill</label>
+            <select id="hole-fill" class="select-input">
+              <option value="voronoi" selected>Voronoi Bleed</option>
+              <option value="inpaint">Inpaint (Telea)</option>
+            </select>
+          </div>
+          <div class="lp-row">
+            <label for="mask-erode-px">Edge Erosion <span id="mask-erode-val">2 px</span></label>
+            <input id="mask-erode-px" type="range" min="0" max="3" step="1" value="2" />
+          </div>
+        </div>
+
+        <label class="check-row">
+          <input id="opt-remove-holes" type="checkbox" checked />
+          <span>Remove Interior Holes <em>(spokes, arches, frames)</em></span>
+        </label>
 
         <label class="check-row">
           <input id="opt-optimize" type="checkbox" />
@@ -387,6 +418,10 @@
             <label><input type="checkbox" value="Hand_Idle" /> Hand Idle</label>
             <label><input type="checkbox" value="Grip_Handle" /> Grip Handle</label>
             <label><input type="checkbox" value="Grip_Trigger" /> Grip Trigger</label>
+            <label><input type="checkbox" value="Grip_Pistol" /> Grip Pistol</label>
+            <label><input type="checkbox" value="Grip_Sword" /> Grip Sword</label>
+            <label><input type="checkbox" value="Grip_Torch" /> Grip Torch</label>
+            <label><input type="checkbox" value="Grip_TwoHanded" /> Grip 2H</label>
             <label><input type="checkbox" value="Fist" /> Fist</label>
             <label><input type="checkbox" value="Open_Spread" /> Open Spread</label>
             <label><input type="checkbox" value="Point" /> Point</label>
@@ -502,6 +537,18 @@
               </div>
             </div>
             <div>
+              <label class="field-label" for="stage-grip-preset">GripSocket Offset Preset</label>
+              <div style="display:flex;gap:6px;">
+                <select id="stage-grip-preset" class="select-input" style="flex:1;">
+                  <option value="sword">Sword Hilt</option>
+                  <option value="torch">Torch</option>
+                  <option value="pistol">Pistol</option>
+                  <option value="flask">Flask / Potion</option>
+                </select>
+                <button type="button" id="btn-stage-apply-grip" class="btn btn-secondary btn-sm" style="width:auto;padding:5px 9px;" title="Apply grip offset preset">Apply</button>
+              </div>
+            </div>
+            <div>
               <label class="field-label" for="stage-clip-select">Animation Clip</label>
               <select id="stage-clip-select" class="select-input">
                 <option value="">Rest Pose</option>
@@ -512,10 +559,12 @@
 
         <div class="cta-stack">
           <button id="btn-stage-export-glb" class="btn btn-primary" disabled>Export Combined GLB</button>
+          <input type="file" id="file-stage-json" accept=".json,application/json" hidden />
           <div class="two-col">
-            <button id="btn-stage-copy-json" class="btn btn-secondary" disabled>Copy Socket JSON</button>
-            <button id="btn-stage-download-json" class="btn btn-secondary" disabled>Save JSON</button>
+            <button id="btn-stage-download-json" class="btn btn-secondary" disabled title="Save reloadable *.stage.json scene">Save Scene</button>
+            <button id="btn-stage-load-json" class="btn btn-secondary" title="Load a saved *.stage.json scene">Load Scene</button>
           </div>
+          <button id="btn-stage-copy-json" class="btn btn-ghost btn-sm" disabled>Copy Socket JSON</button>
         </div>
       </div>
     </aside>
@@ -563,6 +612,8 @@
               <button type="button" class="seg-btn" data-gizmo="rotate">Rotate (R)</button>
               <button type="button" class="seg-btn" data-gizmo="scale">Scale (S)</button>
             </div>
+            <button type="button" id="btn-stage-undo" class="tb-btn" title="Undo Stage change (Ctrl+Z)" disabled>↩</button>
+            <button type="button" id="btn-stage-redo" class="tb-btn" title="Redo Stage change (Ctrl+Y)" disabled>↪</button>
             <button type="button" id="btn-stage-tb-fps" class="tb-btn">FPS Cam</button>
             <div class="anim-player" id="stage-player">
               <button type="button" id="btn-stage-play" class="tb-btn active">Pause</button>
@@ -577,6 +628,13 @@
               </select>
             </div>
           </div>
+          <select id="vp-channel" class="tb-select" title="Material channel preview">
+            <option value="pbr" selected>PBR</option>
+            <option value="albedo">Albedo</option>
+            <option value="normal">Normal</option>
+            <option value="roughness">Roughness</option>
+            <option value="metallic">Metallic</option>
+          </select>
           <select id="light-preset" class="tb-select" title="Lighting preset">
             <option value="studio" selected>Studio 3-Point</option>
             <option value="daylight">Outdoor Daylight</option>
@@ -627,6 +685,9 @@
         <div class="rig-guide-hud hidden" id="rig-guide-hud">
           <span class="rgh-label" id="rgh-label">Drag any joint dot to move • Right-click dot to reset</span>
           <span class="rgh-badge hidden" id="rgh-count">0 edited</span>
+          <button type="button" class="tb-btn active" id="btn-rgh-weights" title="Show vertex weight heatmap when hovering a joint dot">Weights</button>
+          <button type="button" class="tb-btn" id="btn-rgh-undo" title="Undo joint edit (Ctrl+Z)" disabled>↩</button>
+          <button type="button" class="tb-btn" id="btn-rgh-redo" title="Redo joint edit (Ctrl+Y)" disabled>↪</button>
           <button type="button" class="tb-btn" id="btn-rgh-reset" title="Reset all manually dragged joint points">Reset Points</button>
           <button type="button" class="tb-btn btn-rgh-apply" id="btn-rgh-apply" title="Re-rig mesh using your current joint positions">Apply &amp; Re-Rig</button>
           <button type="button" class="tb-btn btn-rgh-apply-anim" id="btn-rgh-apply-anim" title="Re-rig and re-bake animations with your current joint positions">Rig &amp; Re-Animate</button>
@@ -671,8 +732,52 @@
           <button type="button" id="btn-close-atlas" class="mini-btn">×</button>
         </div>
       </div>
-      <div class="modal-body">
+      <div class="modal-body" style="gap:10px;">
+        <div class="seg-group" id="atlas-map-tabs">
+          <button type="button" class="seg-btn active" data-map="atlas">Albedo</button>
+          <button type="button" class="seg-btn" data-map="normal_atlas">Normal</button>
+          <button type="button" class="seg-btn" data-map="roughness_atlas">Roughness</button>
+          <button type="button" class="seg-btn" data-map="metallic_atlas">Metallic</button>
+        </div>
         <img id="atlas-modal-img" class="atlas-img" alt="Texture atlas" />
+      </div>
+    </div>
+  </div>
+
+  <div class="modal hidden" id="mask-modal">
+    <div class="modal-card mask-modal-card">
+      <div class="modal-head">
+        <span>Live Cutout Mask Preview</span>
+        <button type="button" id="btn-close-mask" class="mini-btn">×</button>
+      </div>
+      <div class="modal-body mask-modal-body">
+        <div class="mask-toolbar">
+          <div class="seg-group" id="mask-slot-tabs">
+            <button type="button" class="seg-btn active" data-slot="front">Front</button>
+            <button type="button" class="seg-btn" data-slot="back">Back</button>
+            <button type="button" class="seg-btn" data-slot="left">Left</button>
+            <button type="button" class="seg-btn" data-slot="right">Right</button>
+            <button type="button" class="seg-btn" data-slot="top">Top</button>
+          </div>
+          <div class="seg-group" id="mask-view-tabs">
+            <button type="button" class="seg-btn active" data-view="overlay">Overlay</button>
+            <button type="button" class="seg-btn" data-view="mask">B&amp;W Mask</button>
+          </div>
+        </div>
+        <div class="mask-controls-bar">
+          <label class="check-row" style="font-size:11.5px;">
+            <input id="mm-remove-holes" type="checkbox" checked />
+            <span>Remove Interior Holes</span>
+          </label>
+          <div class="mm-erode">
+            <label for="mm-erode-px">Erosion <span id="mm-erode-val">2 px</span></label>
+            <input id="mm-erode-px" type="range" min="0" max="3" step="1" value="2" />
+          </div>
+        </div>
+        <img id="mask-modal-img" class="mask-img" alt="Mask preview" />
+        <div class="mask-stats-bar" id="mask-stats-bar">
+          <span>Red = outer background • Magenta = interior hole removed</span>
+        </div>
       </div>
     </div>
   </div>

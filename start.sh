@@ -6,6 +6,9 @@ PY="python3"
 if [[ -x ".venv/bin/python" ]]; then
   PY=".venv/bin/python"
 fi
+if [[ -n "${TRIPOSG_VENV_PYTHON:-}" && -x "${TRIPOSG_VENV_PYTHON}" ]]; then
+  PY="${TRIPOSG_VENV_PYTHON}"
+fi
 
 echo "================================================================"
 echo "  TripoSG Studio - Local Image to 3D (MIT / Offline)"

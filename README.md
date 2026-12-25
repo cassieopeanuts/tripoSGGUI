@@ -1,44 +1,87 @@
-# TripoSG Studio (`tripoSGGUI`)
+# TripoSG Studio (`tripoSGGUI`) — v1.2.0
 
-A **100% offline, MIT-licensed, cross-GPU / cross-OS** local web GUI for turning **front (+ optional back) concept images** into textured, rigged, and animated **game-ready `.glb` assets** using **[TripoSG](https://github.com/VAST-AI-Research/TripoSG)** + **Blender 4+/5+** + **Three.js**.
+A **100% offline, MIT-licensed, cross-GPU / cross-OS** local web GUI for turning **concept images (Front + optional Back / Left / Right / Top + dual Normal maps)** into textured, rigged, animated, and stage-assembled **game-ready `.glb` assets** using **[TripoSG](https://github.com/VAST-AI-Research/TripoSG)** + **Blender 4.2+/5.x** + **Three.js**.
 
 No subscriptions, no cloud credits, no CDN requests, no non-commercial weights.
 
-![TripoSG Studio Screenshot](docs/screenshot_studio.png)
+![TripoSG Studio v1.2.0](docs/screenshot_studio.png)
 
 ---
 
-## Features
+## What's New in v1.2.0
 
-- **Drag-and-Drop Front / Back Concept Windows** — automatic border flood-fill alpha cutout for clean `#FFFFFF` backgrounds (preserving interior white/ivory highlights and skipping `rembg`), plus `rembg` fallback for arbitrary photos.
-- **Persistent Warm GPU Worker** — loads TripoSG weights in `fp16` with `low_cpu_mem_usage=True` once and keeps them warm across generations (`~30–45s` per mesh on mid-range GPUs), with live progress, **`Cancel`**, and **`Unload GPU`** VRAM release.
-- **Creature / Prop Asset Switcher & Quality-Safe Baking (`baker.py`)**:
-  - **`Creature`** default (`8,000` tris, `512×512` atlas, `1.75 m`, smooth shading, `Front / Back` split UV)
-  - **`Prop`** default (`6,000` tris, `512×512` atlas, `1.0 m`, `Box / Tri-Planar` UV to eliminate side smear on crates/swords/vehicles)
-  - **Pivot Origin** control (`Floor / Bottom`, `Center / BBox`, `Grip / Handle`)
-  - **2-stage decimation cleanup** (welds duplicate verts, removes dust islands, light `2.5°` planar dissolve before collapse)
-  - Optional **`Retro / PS1 Look`** (flat shading + RGB555 5-bit palette quantization + Nearest texture filtering) & optional **`gltfpack`** compression
-- **Multi-Archetype Decoupled Auto-Rigger (`rigging.py`)** — writes `rigged.glb` alongside `model.glb` without modifying the original, preserves UVs & PS1 filtering, repairs unweighted verts via side/limb-gated distance weights, and saves topology/weight QA stats to `meta.json`:
-  | Archetype | Bones | Best For |
-  |---|---:|---|
-  | `biped` | 21 | Humans, mages, knights, skeletons (Godot `SkeletonProfileHumanoid`) |
-  | `creature_tail` | 25 | Rat-men, lizardfolk, demons, catfolk |
-  | `humanoid_wings` | 27 | Angels, gargoyles, harpies, winged demons |
-  | `quadruped` | 21 | Wolves, horses, bears, boars, hounds |
-  | `avian` | 19 | Birds, wyverns, griffins |
-  | `arachnid` | 29 | Spiders, beetles, crabs |
-  | `serpent` | 10 | Snakes, worms, wyrms, tentacles |
-  | `prop_hinge` | 2 | Chests, doors, hinged boxes (clean split-weight `Base`/`Lid`) |
-  | `prop_root` | 1 | Weapons, staffs, pickups |
-  | `prop` | 0 | Static skip |
-  - Plus **Joint Offset sliders** (`Hip / Hinge Height`, `Shoulder / Leg Span`, `Tail / Abdomen Pitch`) and optional **`unirig_worker`** CUDA contributor hook (`TRIPOSG_UNIRIG_CMD`).
-- **Auto-Animation Baker & Retargeter (`animator.py`)** — exports multi-clip **`animated.glb`** (Blender slotted Actions + NLA tracks):
-  - **12 built-in offline procedural clips** (auto-filtered to bones present on your rig): `Idle`, `Walk`, `Run`, `Attack`, `Jump`, `Hit`, `Death`, `Fly`, `Tail_Wag`, `Slither`, `Open`, `Float_Spin`
-  - **External `.glb` / `.gltf` / `.fbx` quaternion retargeter** — drop in CC0 clips from **[Mesh2Motion](https://github.com/Mesh2Motion/mesh2motion-assets)**, **[Quaternius](https://quaternius.com/)**, or Mixamo (strips `mixamorig:`/`ValveBiped.`/`def_` prefixes, supports in-place root lock)
-- **Live Three.js WebGL2 Viewport**:
-  - **5 universal lighting presets** (`Studio 3-Point`, `Outdoor Daylight`, `Flat Albedo`, `Dramatic Rim`, `Warm Key / Night`) + **`Lights`** popover (`Key Intensity`, `Light Orbit 0°–360°`, `Fill / Ambient`, `Backdrop Dark|Gray|Light`, `Show Ground Grid`)
-  - Real **`AnimationMixer`** playback bar (clip selector, `Play`/`Pause`, scrubber, `0.25×–2×` speed), **`Bones`** (`SkeletonHelper`) overlay, `Wireframe`, `Spin`, `Snapshot`, and `Atlas PNG` inspector.
-- **Single-Instance Server** — enforces exclusive port binding on Windows (`SO_EXCLUSIVEADDRUSE`) and `--replace` graceful handoff so relaunching never stacks stale background processes.
+- **Live Cutout Mask Preview** modal (`Overlay` + `B&W Mask`) using the exact same `_extract_fg_mask()` pipeline as Blender baking, with live `Remove Interior Holes` toggle, `Edge Erosion (0–3 px)` slider, and per-slot tabs (`Front / Back / Left / Right / Top`).
+- **Optional `TOP` View Slot (`2×3` Hex Atlas)** for roofs, crates, carts, and hollow props + selectable **Hole / Edge Fill** (`Voronoi Bleed` vs `Inpaint (Telea)`).
+- **Upgraded Auto PBR (`Normal + Roughness + Metallic`)** separating dark neutral/cool metal hardware & rivets from warm matte wood/cloth/skin, plus internal atlas seam-fade and live **viewport channel switcher** (`PBR / Albedo / Normal / Roughness / Metallic`) and multi-tab **Atlas PNG** preview.
+- **Rig Guide Weight Heatmap** — hover or drag any joint dot to inspect **exact baked vertex weights** on rigged meshes (or fast pre-rig capsule estimates on `Baked` / `Raw` meshes).
+- **4 New FPS Hand Grip Clips** (`Grip_Pistol`, `Grip_Sword`, `Grip_Torch`, `Grip_TwoHanded`) + refined procedural `Attack` / `Hit` / `Death` arcs for quadrupeds, arachnids, winged humanoids, and serpents.
+- **Stage / Assembly Mode Upgrades** — reloadable **`*.stage.json` Save / Load Scene**, **`GripSocket` Offset Presets** (`Sword Hilt`, `Torch`, `Pistol`, `Flask / Potion`), **`Ctrl+Z` / `Ctrl+Y` Undo / Redo** (for both Stage transforms and Rig Guide joint edits), automatic `Scene Name` reset after export, and inline library card **Rename (`✎`)**.
+- **Automated `tests/` Suite** — 15 stdlib `unittest` checks covering white/chroma-key/neutral masking, white-bone regression, hole-fill, Auto PBR metal/wood separation, `2×3` hex atlas, rig presets, FPS grips, and optional local GLB socket verification.
+
+---
+
+## Core Features
+
+### 1. Multi-View Input, Masking & 6 Visual Styles (`baker.py`)
+- **4-View + Top Concept Slots** (`Front *`, `Back`, `Left`, `Right`, `Top`) with automatic back-view flip alignment, plus **Dual Tangent-Space Normal Maps** (`Normal Front`, `Normal Back`, watermark/corner-noise filtering, `Project` or `UV Tile` mode, `Strength 0–2×`).
+- **Smart 4-Corner Backdrop Auto-Detection** — automatically handles transparent `RGBA`, clean `#FFFFFF`, neutral `#808080`, and chroma-key `#FF00FF` / `#00FF00` backgrounds, removing flat interior holes (spokes, arches, cages) while keeping shaded bright materials safe.
+- **6 Visual Styles:**
+  | Style | Shading & Filtering | Typical Defaults |
+  |---|---|---|
+  | `pbr_clean` | Smooth • Linear | 8,000 tris • 512 px |
+  | `hd_sculpt` | Smooth • Linear | 16,000 tris • 1024 px |
+  | `stylized` | Smooth • Matte boost | 6,000 tris • 512 px |
+  | `lowpoly_flat` | Flat faceted • Linear | 3,500 tris • 512 px |
+  | `ps1_retro` | Flat • RGB555 • Nearest | 2,500 tris • 256 px |
+  | `pixel_3d` | Flat • 24-bit • Nearest | 4,000 tris • 256 px |
+- **Asset Type Presets:** `Creature`, `Prop`, `Hand`, `Head`, `Modular`, `Raw Mesh` with **`Scale By`** (`Vertical Height`, `Longest Axis`, `Modular Grid Snap`), **`Pivot Origin`** (`Floor`, `Center`, `Grip / Handle`, `Wrist / Cuff`), **`UV Projection`** (`Front / Back`, `4-View`, `Box / Tri-Planar`), 2-stage curvature-safe decimation, and optional **`gltfpack`** compression.
+
+![Live Cutout Mask Preview](docs/screenshot_mask_preview.png)
+
+### 2. Multi-Archetype Auto-Rigger & Draggable Rig Guide (`rigging.py`)
+Writes `rigged.glb` alongside `model.glb` without modifying the original, preserves UVs & Nearest filtering, repairs unweighted verts, and records topology/weight stats in `meta.json`:
+
+| Preset | Bones | Best For |
+|---|---:|---|
+| `biped` | 21 | Humans, mages, knights (Godot `SkeletonProfileHumanoid`) |
+| `creature_tail` | 25 | Rat-men, lizardfolk, demons, catfolk |
+| `humanoid_wings` | 27 | Angels, gargoyles, harpies, winged demons |
+| `quadruped` | 21 | Wolves, horses, bears, boars, hounds |
+| `avian` | 19 | Birds, wyverns, griffins |
+| `arachnid` | 29 | Spiders, beetles, crabs |
+| `serpent` | 10 | Snakes, worms, wyrms, tentacles |
+| `hand_right` / `hand_left` | 19 | FPS rigged hands with vertical `GripSocket` & branch-isolated finger weights |
+| `head_bust` | 5 | Talking heads / busts (`Neck`, `Head`, `Jaw`, `LeftEye`, `RightEye`) |
+| `prop_sockets` | 3 | Weapons/items with `Root`, `GripSocket`, and `TipSocket` |
+| `prop_hinge` | 2 | Chests, doors, hinged boxes (`Base` + `Lid`) |
+| `prop_root` | 1 | Single-bone props & pickups |
+| `prop` | 0 | Static skip |
+
+- **Interactive 3D Rig Guide:** live-editable joint dots (drag to override `Bone.head`/`tail`, right-click dot to reset, **`Ctrl+Z` / `Ctrl+Y` Undo/Redo**), parametric offset sliders, and **Weight Heatmap** toggle (`Weights`).
+- **Optional CUDA Worker Hook (`TRIPOSG_UNIRIG_CMD`):** select `UniRig Worker (CUDA)` in `Rig Engine` to delegate rigging to an external script receiving `--input`, `--output`, `--preset`.
+
+![Rig Guide with Live Weight Heatmap](docs/screenshot_rig_heatmap.png)
+
+### 3. Procedural Animation Baker & Retargeter (`animator.py`)
+Exports multi-clip **`animated.glb`** (Blender slotted Actions + NLA tracks):
+- **Creatures & Props:** `Idle`, `Walk`, `Run`, `Attack`, `Jump`, `Hit`, `Death`, `Fly`, `Tail_Wag`, `Slither`, `Open`, `Float_Spin`
+- **FPS Hands:** `Hand_Idle`, `Grip_Handle`, `Grip_Trigger`, `Grip_Pistol`, `Grip_Sword`, `Grip_Torch`, `Grip_TwoHanded`, `Fist`, `Open_Spread`, `Point`, `Pinch`
+- **Head / Bust:** `Talk`, `Nod`, `Look_Around`, `Open_Wide`
+- **External `.glb` / `.gltf` / `.fbx` Quaternion Retargeter** — drop in CC0 clips from **[Mesh2Motion](https://github.com/Mesh2Motion/mesh2motion-assets)**, **[Quaternius](https://quaternius.com/)**, or Mixamo (strips `mixamorig:`/`ValveBiped.`/`def_` prefixes, supports in-place root lock).
+
+### 4. Stage / Assembly Mode & Game-Engine Export (`exporter.py`)
+- **Stage Mode:** spawn multiple library models, transform with Three.js **`TransformControls`** (`G`/`R`/`S` + snap), parent to bones/sockets (`GripSocket`, `TipSocket`, `RightHand`, `LeftHand`, `Head`, etc.), apply **`GripSocket` Offset Presets** (`Sword Hilt`, `Torch`, `Pistol`, `Flask / Potion`), arrange **FPS Dual Hands** with 70° viewmodel camera, scrub synchronized clips, **Save / Load `*.stage.json`**, **Undo / Redo (`Ctrl+Z`/`Ctrl+Y`)**, and export a combined **`Stage_Scene` GLB**.
+- **Game Pack (`.zip`):** LOD0 / LOD1 / LOD2 + convex hull collider (`-convcolonly`) + textures + `manifest.json`.
+- **Mirror `L ↔ R`:** creates a properly mirrored Left/Right copy (renaming bones & preserving rigs/animations).
+- **Batch Queue:** sequential generation of up to 40 images with shared sidebar settings.
+- **Library Management:** inline **Rename (`✎`)**, **Delete (`×`)**, `Atlas PNG` inspector (`Albedo / Normal / Roughness / Metallic`).
+
+![Stage / Assembly Mode — FPS Dual Hands](docs/screenshot_stage.png)
+
+### 5. Local Persistent Worker & Viewport
+- **Warm GPU Worker** (`worker.py`) keeps TripoSG weights warm in `fp16` across runs with live progress, **`Cancel`**, and **`Unload GPU`**.
+- **5 Lighting Presets** (`Studio 3-Point`, `Outdoor Daylight`, `Flat Albedo`, `Dramatic Rim`, `Warm Key / Night`) + `Lights` popover (`Key Intensity`, `Light Orbit 0°–360°`, `Fill / Ambient`, `Backdrop`, `Grid`).
+- **Single-Instance Server** with exclusive port binding on Windows and `--replace` graceful handoff.
 
 ---
 
@@ -54,8 +97,8 @@ No subscriptions, no cloud credits, no CDN requests, no non-commercial weights.
 
 **Prerequisites:**
 1. **Python 3.10–3.13**
-2. **Blender 4.2+ or 5.x** (used headlessly for baking, rigging & animation — [blender.org](https://www.blender.org/download/))
-3. ~**10 GB free disk** (prefer an SSD for fast cold imports — override with `TRIPOSG_WEIGHTS_DIR`)
+2. **Blender 4.2+ or 5.x** (headless baking, rigging, animation & LOD export — [blender.org](https://www.blender.org/download/))
+3. ~**10 GB free disk** (prefer an SSD — override with `TRIPOSG_WEIGHTS_DIR`)
 
 ---
 
@@ -84,9 +127,20 @@ Open **`http://127.0.0.1:8765`** in your browser.
 
 ---
 
+## Running Tests
+
+```bash
+python -m unittest discover -s tests -v
+# Optional live UI smoke check (Playwright):
+node tests/smoke_ui.mjs http://127.0.0.1:8765
+```
+*(Set `TRIPOSG_OUTPUT_DIR` to additionally run the optional real-GLB bone/socket/axis integration checks.)*
+
+---
+
 ## Prompting Best Results
 
-See **[PROMPT_GUIDE.md](PROMPT_GUIDE.md)** for the **7 universal rules** and copy-paste **Front / Back / Prop** templates tailored for image generators (Gemini / Nano Banana, etc.) feeding directly into TripoSG Studio.
+See **[PROMPT_GUIDE.md](PROMPT_GUIDE.md)** for the **7 universal rules** and copy-paste templates for **Characters**, **FPS Hands (Left/Right)**, **Head / Bust**, **4-View + Top Hollow Props on chroma-key**, and **Tangent-Space Normal Maps**.
 
 ---
 
@@ -98,7 +152,7 @@ See **[PROMPT_GUIDE.md](PROMPT_GUIDE.md)** for the **7 universal rules** and cop
 | `TRIPOSG_OUTPUT_DIR` | `./output` | Custom output directory for generated assets |
 | `TRIPOSG_DEVICE` | `auto` | Force `cuda`, `xpu`, `mps`, or `cpu` |
 | `TRIPOSG_DTYPE` | `auto` | Force `fp16`, `bf16`, or `fp32` |
-| `TRIPOSG_VENV_PYTHON` | `.venv` python | Use a custom Python virtualenv for inference |
+| `TRIPOSG_VENV_PYTHON` | `.venv` python | Use a custom Python virtualenv for server/inference |
 | `BLENDER_BIN` | Auto-detected | Path to `blender` executable |
 | `GLTFPACK_BIN` | `PATH` lookup | Optional path to `gltfpack` binary |
 | `TRIPOSG_UNIRIG_CMD` | *(unset)* | Optional external CUDA neural auto-rigger command hook |

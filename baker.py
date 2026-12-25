@@ -40,12 +40,18 @@ def _locate_gltfpack() -> Optional[str]:
     return shutil.which("gltfpack")
 
 
-def _extract_fg_mask(img_path: Path, remove_holes: bool = True) -> "tuple[np.ndarray, np.ndarray]":
-    """Return (rgb, fg_mask) using alpha, 4-corner backdrop detection, and optional flat interior-hole removal."""
+def _extract_fg_mask(
+    img_path: Path,
+    remove_holes: bool = True,
+    erode_px: int = 2,
+    return_info: bool = False,
+):
+    """Return (rgb, fg_mask[, info]) using alpha, 4-corner backdrop detection, and optional flat interior-hole removal."""
     import cv2
     import numpy as np
     from PIL import Image
 
+    erode_px = max(0, min(3, int(erode_px)))
     rgba = np.asarray(Image.open(img_path).convert("RGBA"))
     rgb = rgba[:, :, :3].copy()
     alpha = rgba[:, :, 3]
@@ -53,10 +59,24 @@ def _extract_fg_mask(img_path: Path, remove_holes: bool = True) -> "tuple[np.nda
 
     if has_alpha:
         fg = alpha > 24
-        kernel = np.ones((3, 3), np.uint8)
-        fg_er = cv2.erode(fg.astype(np.uint8), kernel, iterations=1) > 0
-        if int(fg_er.sum()) >= int(0.6 * int(fg.sum())):
-            fg = fg_er
+        er_applied = 0
+        if erode_px > 0:
+            kernel = np.ones((3, 3), np.uint8)
+            base_sum = int(fg.sum())
+            for k in range(min(erode_px, 2), 0, -1):
+                fg_er = cv2.erode(fg.astype(np.uint8), kernel, iterations=k) > 0
+                if int(fg_er.sum()) >= int(0.55 * base_sum):
+                    fg = fg_er
+                    er_applied = k
+                    break
+        if return_info:
+            return rgb, fg, {
+                "bg_mode": "alpha",
+                "bg_rgb": [0, 0, 0],
+                "fg_ratio": round(float(fg.mean()), 4),
+                "holes_removed_px": 0,
+                "erode_applied": er_applied,
+            }
         return rgb, fg
 
     h, w = rgb.shape[:2]
@@ -71,6 +91,7 @@ def _extract_fg_mask(img_path: Path, remove_holes: bool = True) -> "tuple[np.nda
     bg_sat = float(bg_rgb.max() - bg_rgb.min())
     is_chroma = bg_sat >= 40.0
     is_white_bg = (float(bg_rgb.min()) >= 230.0) and (bg_sat <= 20.0)
+    bg_mode = "chroma" if is_chroma else ("white" if is_white_bg else "neutral")
 
     diff = np.abs(rgb.astype(np.float32) - bg_rgb[None, None, :]).max(axis=2)
     sat = rgb.max(axis=2).astype(np.int16) - rgb.min(axis=2).astype(np.int16)
@@ -125,24 +146,33 @@ def _extract_fg_mask(img_path: Path, remove_holes: bool = True) -> "tuple[np.nda
 
     fg = ~(bg_outer | bg_holes)
     fg_sum = int(fg.sum())
-    kernel = np.ones((3, 3), np.uint8)
-    fg_er2 = cv2.erode(fg.astype(np.uint8), kernel, iterations=2) > 0
-    if int(fg_er2.sum()) >= int(0.55 * fg_sum):
-        fg = fg_er2
-    else:
-        fg_er1 = cv2.erode(fg.astype(np.uint8), kernel, iterations=1) > 0
-        if fg_er1.any():
-            fg = fg_er1
+    er_applied = 0
+    if erode_px > 0 and fg_sum > 0:
+        kernel = np.ones((3, 3), np.uint8)
+        for k in range(erode_px, 0, -1):
+            fg_er = cv2.erode(fg.astype(np.uint8), kernel, iterations=k) > 0
+            if int(fg_er.sum()) >= int(0.55 * fg_sum) or (k == 1 and fg_er.any()):
+                fg = fg_er
+                er_applied = k
+                break
+    if return_info:
+        return rgb, fg, {
+            "bg_mode": bg_mode,
+            "bg_rgb": [int(round(float(bg_rgb[0]))), int(round(float(bg_rgb[1]))), int(round(float(bg_rgb[2])))],
+            "fg_ratio": round(float(fg.mean()), 4),
+            "holes_removed_px": int(bg_holes.sum()),
+            "erode_applied": er_applied,
+        }
     return rgb, fg
 
 
-def _should_flip_back(front_path: Path, back_path: Path) -> bool:
+def _should_flip_back(front_path: Path, back_path: Path, remove_holes: bool = True, erode_px: int = 2) -> bool:
     """Detect whether back view is already aligned with front (flip_h=False) or mirrored 180° (flip_h=True)."""
     import cv2
     import numpy as np
 
-    _, ffg = _extract_fg_mask(front_path)
-    _, bfg = _extract_fg_mask(back_path)
+    _, ffg = _extract_fg_mask(front_path, remove_holes=remove_holes, erode_px=erode_px)
+    _, bfg = _extract_fg_mask(back_path, remove_holes=remove_holes, erode_px=erode_px)
     if not ffg.any() or not bfg.any():
         return True
 
@@ -160,12 +190,19 @@ def _should_flip_back(front_path: Path, back_path: Path) -> bool:
     return res
 
 
-def _prepare_ortho_bleed(img_path: Path, out_path: Path, flip_h: bool = False) -> None:
+def _prepare_ortho_bleed(
+    img_path: Path,
+    out_path: Path,
+    flip_h: bool = False,
+    remove_holes: bool = True,
+    erode_px: int = 2,
+    fill_mode: str = "voronoi",
+) -> None:
     import cv2
     import numpy as np
     from PIL import Image
 
-    rgb, fg = _extract_fg_mask(img_path)
+    rgb, fg = _extract_fg_mask(img_path, remove_holes=remove_holes, erode_px=erode_px)
 
     ys, xs = np.nonzero(fg)
     if len(xs) == 0 or len(ys) == 0:
@@ -177,13 +214,17 @@ def _prepare_ortho_bleed(img_path: Path, out_path: Path, flip_h: bool = False) -
 
     inv_mask = (~fg_c).astype(np.uint8)
     if inv_mask.any():
-        _, labels = cv2.distanceTransformWithLabels(inv_mask, cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL)
-        fg_rgb = rgb_c[fg_c]
-        fg_lbls = labels[fg_c]
-        lut = np.zeros((int(labels.max()) + 1, 3), dtype=np.uint8)
-        lut[fg_lbls] = fg_rgb
-        bled = lut[labels]
-        bled[fg_c] = rgb_c[fg_c]
+        if fill_mode == "inpaint":
+            bled = cv2.inpaint(rgb_c, inv_mask * 255, inpaintRadius=5, flags=cv2.INPAINT_TELEA)
+            bled[fg_c] = rgb_c[fg_c]
+        else:
+            _, labels = cv2.distanceTransformWithLabels(inv_mask, cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL)
+            fg_rgb = rgb_c[fg_c]
+            fg_lbls = labels[fg_c]
+            lut = np.zeros((int(labels.max()) + 1, 3), dtype=np.uint8)
+            lut[fg_lbls] = fg_rgb
+            bled = lut[labels]
+            bled[fg_c] = rgb_c[fg_c]
     else:
         bled = rgb_c
 
@@ -211,10 +252,16 @@ def _synthesize_auto_pbr(
     albedo_atlas_path: Path,
     out_normal_atlas: Optional[Path],
     out_roughness_atlas: Optional[Path],
+    out_metallic_atlas: Optional[Path] = None,
     base_roughness: float = 0.62,
     generate_normal: bool = True,
+    atlas_layout: str = "quad",
 ) -> None:
-    """Derive multi-scale tangent-space normal & micro-roughness maps from any albedo atlas."""
+    """Derive multi-scale tangent-space normal, micro-roughness & metalness maps from any albedo atlas.
+
+    Separates neutral/cool low-saturation dark-to-mid metal/iron/rivet regions (higher metallic,
+    lower roughness) from warm/saturated dielectric wood, fabric, leather, and skin regions.
+    """
     import cv2
     import numpy as np
     from PIL import Image
@@ -224,9 +271,10 @@ def _synthesize_auto_pbr(
     gray = (0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]).astype(np.float32) / 255.0
     smooth = cv2.bilateralFilter(gray, d=5, sigmaColor=0.08, sigmaSpace=3.0)
 
+    gx3 = cv2.Sobel(smooth, cv2.CV_32F, 1, 0, ksize=3) * 1.8
+    gy3 = cv2.Sobel(smooth, cv2.CV_32F, 0, 1, ksize=3) * 1.8
+
     if generate_normal and out_normal_atlas is not None:
-        gx3 = cv2.Sobel(smooth, cv2.CV_32F, 1, 0, ksize=3) * 1.8
-        gy3 = cv2.Sobel(smooth, cv2.CV_32F, 0, 1, ksize=3) * 1.8
         gx7 = cv2.Sobel(smooth, cv2.CV_32F, 1, 0, ksize=7) * 0.14
         gy7 = cv2.Sobel(smooth, cv2.CV_32F, 0, 1, ksize=7) * 0.14
         gx = 0.55 * gx3 + 0.45 * gx7
@@ -241,18 +289,66 @@ def _synthesize_auto_pbr(
         fade[-pad:, :] = np.minimum(fade[-pad:, :], ramp[::-1, None])
         fade[:, :pad] = np.minimum(fade[:, :pad], ramp[None, :])
         fade[:, -pad:] = np.minimum(fade[:, -pad:], ramp[None, ::-1])
+        # Also flatten normal across internal atlas cell dividers to prevent seam ridges
+        if atlas_layout in ("split", "quad", "hex"):
+            half_w = w // 2
+            lo, hi = max(0, half_w - pad), min(w, half_w + pad)
+            if hi > half_w:
+                fade[:, half_w:hi] = np.minimum(fade[:, half_w:hi], ramp[:hi - half_w][None, :])
+            if half_w > lo:
+                fade[:, lo:half_w] = np.minimum(fade[:, lo:half_w], ramp[:half_w - lo][::-1][None, :])
+        if atlas_layout == "quad":
+            half_h = h // 2
+            lo, hi = max(0, half_h - pad), min(h, half_h + pad)
+            if hi > half_h:
+                fade[half_h:hi, :] = np.minimum(fade[half_h:hi, :], ramp[:hi - half_h][:, None])
+            if half_h > lo:
+                fade[lo:half_h, :] = np.minimum(fade[lo:half_h, :], ramp[:half_h - lo][::-1][:, None])
+        elif atlas_layout == "hex":
+            for div in (h // 3, (2 * h) // 3):
+                lo, hi = max(0, div - pad), min(h, div + pad)
+                if hi > div:
+                    fade[div:hi, :] = np.minimum(fade[div:hi, :], ramp[:hi - div][:, None])
+                if div > lo:
+                    fade[lo:div, :] = np.minimum(fade[lo:div, :], ramp[:div - lo][::-1][:, None])
         flat = np.array([0.0, 0.0, 1.0], dtype=np.float32)
         vec = flat + (vec - flat) * fade[..., None]
         n_u8 = _renorm_tangent_normal(np.clip(np.round((vec + 1.0) * 127.5), 0, 255).astype(np.uint8))
         out_normal_atlas.parent.mkdir(parents=True, exist_ok=True)
         Image.fromarray(n_u8, mode="RGB").save(out_normal_atlas, format="PNG")
 
+    # Heuristic metal/rivet separation vs dielectric wood/cloth/skin
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV).astype(np.float32)
+    hue_deg = hsv[..., 0] * 2.0  # 0..360
+    sat = hsv[..., 1] / 255.0
+    val = hsv[..., 2] / 255.0
+    # Neutral/cool steel favors low saturation (or slight cool blue-steel tint)
+    cool_steel = ((hue_deg >= 180.0) & (hue_deg <= 255.0)).astype(np.float32)
+    sat_limit = 0.24 + 0.10 * cool_steel
+    sat_score = np.clip((sat_limit - sat) / 0.18, 0.0, 1.0)
+    # Dark-to-mid iron/steel/gunmetal peaks around val 0.34..0.55; chalk-white cloth & soot drop off
+    val_score = np.clip(1.0 - np.abs(val - 0.38) / 0.38, 0.0, 1.0)
+    # Bevels, rivets, specular edge spikes boost metallic confidence
+    grad_e = np.sqrt(gx3 * gx3 + gy3 * gy3)
+    edge_score = np.clip(0.55 + grad_e * 0.85, 0.0, 1.0)
+    raw_metal = sat_score * val_score * edge_score
+    # Suppress warm brown/orange/red hues strictly (wood, leather, cloth, skin)
+    warm_mask = ((hue_deg >= 5.0) & (hue_deg <= 58.0) & (sat >= 0.14)).astype(np.float32)
+    raw_metal *= (1.0 - 0.90 * warm_mask)
+    metal_smooth = cv2.GaussianBlur(raw_metal, (0, 0), sigmaX=1.1)
+    metal_map = np.clip(metal_smooth * 0.92, 0.0, 0.88)
+
+    if out_metallic_atlas is not None:
+        m_u8 = np.clip(np.round(metal_map * 255.0), 0, 255).astype(np.uint8)
+        out_metallic_atlas.parent.mkdir(parents=True, exist_ok=True)
+        Image.fromarray(np.dstack([m_u8, m_u8, m_u8]), mode="RGB").save(out_metallic_atlas, format="PNG")
+
     if out_roughness_atlas is not None:
         blur_lg = cv2.GaussianBlur(smooth, (0, 0), sigmaX=max(2.0, min(h, w) * 0.02))
         cavity = np.clip(blur_lg - smooth, -0.35, 0.35)
         detail = np.abs(gray - smooth)
-        rough = base_roughness + (0.5 - smooth) * 0.24 + cavity * 0.45 + detail * 0.30
-        rough_u8 = np.clip(np.round(np.clip(rough, 0.35, 0.92) * 255.0), 0, 255).astype(np.uint8)
+        rough = base_roughness + (0.5 - smooth) * 0.22 + cavity * 0.42 + detail * 0.30 - metal_map * 0.34
+        rough_u8 = np.clip(np.round(np.clip(rough, 0.18, 0.94) * 255.0), 0, 255).astype(np.uint8)
         out_roughness_atlas.parent.mkdir(parents=True, exist_ok=True)
         Image.fromarray(np.dstack([rough_u8, rough_u8, rough_u8]), mode="RGB").save(out_roughness_atlas, format="PNG")
 
@@ -404,6 +500,80 @@ def _prepare_normal_bleed(normal_path: Path, ref_img_path: Optional[Path], out_p
     Image.fromarray(_renorm_tangent_normal(rgb_c), mode="RGB").save(out_path, format="PNG")
 
 
+def _place_cell(
+    atlas: "np.ndarray",
+    arr: "np.ndarray",
+    row0: int,
+    row1: int,
+    col0: int,
+    col1: int,
+    pad: int,
+) -> tuple[float, float, float, float]:
+    """Place an image inside [row0:row1, col0:col1] with edge-clamped gutters; return Blender UV (u0, u1, v0, v1)."""
+    import numpy as np
+    from PIL import Image
+
+    tex_h, tex_w = atlas.shape[:2]
+    inner_h = max(4, (row1 - row0) - 2 * pad)
+    inner_w = max(4, (col1 - col0) - 2 * pad)
+    resized = np.asarray(Image.fromarray(arr, mode="RGB").resize((inner_w, inner_h), Image.Resampling.LANCZOS), dtype=np.uint8)
+    y0, x0 = row0 + pad, col0 + pad
+    atlas[y0:y0 + inner_h, x0:x0 + inner_w] = resized
+    atlas[y0:y0 + inner_h, col0:x0] = resized[:, 0:1]
+    atlas[y0:y0 + inner_h, x0 + inner_w:col1] = resized[:, -1:]
+    atlas[row0:y0, col0:col1] = atlas[y0:y0 + 1, col0:col1]
+    atlas[y0 + inner_h:row1, col0:col1] = atlas[y0 + inner_h - 1:y0 + inner_h, col0:col1]
+    u0 = x0 / float(tex_w)
+    u1 = (x0 + inner_w) / float(tex_w)
+    v0 = 1.0 - ((y0 + inner_h) / float(tex_h))
+    v1 = 1.0 - (y0 / float(tex_h))
+    return (u0, u1, v0, v1)
+
+
+def _build_hex_atlas(
+    front_bleed: Path,
+    back_bleed: Path,
+    left_bleed: Path,
+    right_bleed: Path,
+    top_bleed: Path,
+    out_atlas: Path,
+    tex_size: int,
+    ps1: bool,
+    style_name: str = "",
+) -> Dict[str, tuple[float, float, float, float]]:
+    """Compose a 2x3 F/B, L/R, TOP/BOTTOM atlas with edge-clamped gutters; return UV rect map."""
+    import numpy as np
+    from PIL import Image
+
+    half = tex_size // 2
+    r1 = tex_size // 3
+    r2 = (2 * tex_size) // 3
+    pad = max(2, int(round(tex_size * 0.015)))
+
+    def _load(p: Path) -> np.ndarray:
+        return np.asarray(Image.open(p).convert("RGB"), dtype=np.uint8)
+
+    top_arr = _load(top_bleed)
+    bot_arr = np.clip(top_arr.astype(np.float32) * 0.72, 0, 255).astype(np.uint8)
+
+    atlas = np.zeros((tex_size, tex_size, 3), dtype=np.uint8)
+    rects = {
+        "front": _place_cell(atlas, _load(front_bleed), 0, r1, 0, half, pad),
+        "back": _place_cell(atlas, _load(back_bleed), 0, r1, half, tex_size, pad),
+        "left": _place_cell(atlas, _load(left_bleed), r1, r2, 0, half, pad),
+        "right": _place_cell(atlas, _load(right_bleed), r1, r2, half, tex_size, pad),
+        "top": _place_cell(atlas, top_arr, r2, tex_size, 0, half, pad),
+        "bottom": _place_cell(atlas, bot_arr, r2, tex_size, half, tex_size, pad),
+    }
+
+    eff_style = style_name or ("ps1_retro" if ps1 else "pbr_clean")
+    atlas = _apply_style_post(atlas, eff_style)
+
+    out_atlas.parent.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(atlas, mode="RGB").save(out_atlas)
+    return rects
+
+
 def _build_normal_atlas(
     normal_path: Optional[Path],
     ref_front_path: Path,
@@ -415,6 +585,7 @@ def _build_normal_atlas(
     normal_back_path: Optional[Path] = None,
     ref_back_path: Optional[Path] = None,
     back_flip_h: bool = True,
+    has_top: bool = False,
 ) -> None:
     """Build lossless non-quantized tangent-space normal atlas matching the color atlas UV layout."""
     import numpy as np
@@ -447,7 +618,14 @@ def _build_normal_atlas(
 
     atlas = np.full((tex_size, tex_size, 3), (128, 128, 255), dtype=np.uint8)
     half = tex_size // 2
-    if use_quad_atlas:
+    if has_top:
+        r1 = tex_size // 3
+        pad = max(2, int(round(tex_size * 0.015)))
+        f_arr = _renorm_tangent_normal(np.asarray(Image.open(n_front).convert("RGB"), dtype=np.uint8))
+        b_arr = _renorm_tangent_normal(np.asarray(Image.open(n_back).convert("RGB"), dtype=np.uint8))
+        _place_cell(atlas, f_arr, 0, r1, 0, half, pad)
+        _place_cell(atlas, b_arr, 0, r1, half, tex_size, pad)
+    elif use_quad_atlas:
         pad = max(2, int(round(tex_size * 0.02)))
         q_size = max(8, half - 2 * pad)
         f_arr = _renorm_tangent_normal(np.asarray(Image.open(n_front).convert("RGB").resize((q_size, q_size), Image.Resampling.LANCZOS), dtype=np.uint8))
@@ -659,10 +837,35 @@ span_y = max(1e-5, max_y - min_y)
 span_z = max(1e-5, max_z - min_z)
 uv_mode = str(cfg.get("uv_mode", "front_back"))
 use_quad_atlas = bool(cfg.get("use_quad_atlas", False))
+uv_rects = cfg.get("uv_rects") or None
 
 for poly in mesh.polygons:
     anx, any_, anz = abs(poly.normal.x), abs(poly.normal.y), abs(poly.normal.z)
-    if use_quad_atlas:
+    if uv_rects:
+        if anz > anx and anz > any_:
+            r = uv_rects["top"] if poly.normal.z >= 0.0 else uv_rects["bottom"]
+            for li in poly.loop_indices:
+                co = mesh.vertices[mesh.loops[li].vertex_index].co
+                u = r[0] + ((co.x - min_x) / span_x) * (r[1] - r[0])
+                v = r[2] + ((co.y - min_y) / span_y) * (r[3] - r[2])
+                uv_layer[li].uv = (u, v)
+        elif any_ >= anx:
+            r = uv_rects["back"] if poly.normal.y > 0.0 else uv_rects["front"]
+            for li in poly.loop_indices:
+                co = mesh.vertices[mesh.loops[li].vertex_index].co
+                u = r[0] + ((co.x - min_x) / span_x) * (r[1] - r[0])
+                v = r[2] + ((co.z - min_z) / span_z) * (r[3] - r[2])
+                uv_layer[li].uv = (u, v)
+        else:
+            is_left = poly.normal.x > 0.0
+            r = uv_rects["left"] if is_left else uv_rects["right"]
+            for li in poly.loop_indices:
+                co = mesh.vertices[mesh.loops[li].vertex_index].co
+                t_y = ((co.y - min_y) / span_y) if is_left else ((max_y - co.y) / span_y)
+                u = r[0] + t_y * (r[1] - r[0])
+                v = r[2] + ((co.z - min_z) / span_z) * (r[3] - r[2])
+                uv_layer[li].uv = (u, v)
+    elif use_quad_atlas:
         if uv_mode == "box" and anz > anx and anz > any_:
             for li in poly.loop_indices:
                 co = mesh.vertices[mesh.loops[li].vertex_index].co
@@ -748,6 +951,18 @@ if roughness_atlas_path and os.path.isfile(roughness_atlas_path):
     mnt.links.new(r_tex.outputs["Color"], bsdf.inputs["Roughness"])
     print("[BAKE] Attached auto roughness map.", flush=True)
 
+metallic_atlas_path = cfg.get("metallic_atlas_path")
+if metallic_atlas_path and os.path.isfile(metallic_atlas_path):
+    m_img = bpy.data.images.load(metallic_atlas_path, check_existing=False)
+    m_img.colorspace_settings.name = "Non-Color"
+    m_img.pack()
+    m_tex = mnt.nodes.new("ShaderNodeTexImage")
+    m_tex.image = m_img
+    m_tex.interpolation = "Linear"
+    m_tex.extension = "EXTEND"
+    mnt.links.new(m_tex.outputs["Color"], bsdf.inputs["Metallic"])
+    print("[BAKE] Attached auto metallic map.", flush=True)
+
 normal_atlas_path = cfg.get("normal_atlas_path")
 normal_strength = max(0.0, min(2.0, float(cfg.get("normal_strength", 1.0))))
 if normal_atlas_path and os.path.isfile(normal_atlas_path):
@@ -815,6 +1030,7 @@ def project_bake(
     back_path: Optional[Path | str] = None,
     left_path: Optional[Path | str] = None,
     right_path: Optional[Path | str] = None,
+    top_path: Optional[Path | str] = None,
     normal_path: Optional[Path | str] = None,
     normal_back_path: Optional[Path | str] = None,
     normal_mode: str = "project",
@@ -822,6 +1038,7 @@ def project_bake(
     auto_pbr: bool = False,
     out_normal_atlas: Optional[Path | str] = None,
     out_roughness_atlas: Optional[Path | str] = None,
+    out_metallic_atlas: Optional[Path | str] = None,
     out_atlas: Optional[Path | str] = None,
     target_faces: int = 8000,
     target_height: float = 1.75,
@@ -834,6 +1051,9 @@ def project_bake(
     ps1: bool = False,
     style: Optional[str] = None,
     optimize: bool = False,
+    remove_holes: bool = True,
+    erode_px: int = 2,
+    hole_fill: str = "voronoi",
     on_line: Optional[Callable[[str], None]] = None,
     on_proc: Optional[Callable[[Optional[subprocess.Popen[str]]], None]] = None,
 ) -> Dict[str, Any]:
@@ -846,6 +1066,7 @@ def project_bake(
     back_p = Path(back_path).resolve() if back_path else front_p
     left_p = Path(left_path).resolve() if left_path else None
     right_p = Path(right_path).resolve() if right_path else None
+    top_p = Path(top_path).resolve() if top_path else None
     normal_p = Path(normal_path).resolve() if normal_path else None
     normal_back_p = Path(normal_back_path).resolve() if normal_back_path else None
     out_glb = Path(output_glb).resolve()
@@ -857,12 +1078,18 @@ def project_bake(
         raise FileNotFoundError(f"Left image not found: {left_p}")
     if right_p and not right_p.is_file():
         raise FileNotFoundError(f"Right image not found: {right_p}")
+    if top_p and not top_p.is_file():
+        raise FileNotFoundError(f"Top image not found: {top_p}")
     if normal_p and not normal_p.is_file():
         raise FileNotFoundError(f"Normal map not found: {normal_p}")
     if normal_back_p and not normal_back_p.is_file():
         raise FileNotFoundError(f"Back normal map not found: {normal_back_p}")
 
-    use_quad_atlas = bool(left_p or right_p or uv_mode == "quad")
+    eff_fill = "inpaint" if str(hole_fill).lower() == "inpaint" else "voronoi"
+    eff_erode = max(0, min(3, int(erode_px)))
+    eff_holes = bool(remove_holes)
+    use_hex_atlas = bool(top_p)
+    use_quad_atlas = bool(left_p or right_p or uv_mode == "quad") and not use_hex_atlas
     style_name = str(style) if style else ("ps1_retro" if ps1 else "pbr_clean")
     ps1_compat = (style_name == "ps1_retro")
     base_rough_map = {
@@ -876,33 +1103,40 @@ def project_bake(
         td_p = Path(td)
         front_bleed = td_p / "front_bleed.png"
         back_bleed = td_p / "back_bleed.png"
-        back_flip_h = _should_flip_back(front_p, back_p) if back_path else False
-        _prepare_ortho_bleed(front_p, front_bleed, flip_h=False)
-        _prepare_ortho_bleed(back_p, back_bleed, flip_h=back_flip_h)
+        back_flip_h = _should_flip_back(front_p, back_p, remove_holes=eff_holes, erode_px=eff_erode) if back_path else False
+        _prepare_ortho_bleed(front_p, front_bleed, flip_h=False, remove_holes=eff_holes, erode_px=eff_erode, fill_mode=eff_fill)
+        _prepare_ortho_bleed(back_p, back_bleed, flip_h=back_flip_h, remove_holes=eff_holes, erode_px=eff_erode, fill_mode=eff_fill)
 
         final_atlas = Path(out_atlas).resolve() if out_atlas else (td_p / "atlas.png")
         final_atlas.parent.mkdir(parents=True, exist_ok=True)
-        if use_quad_atlas:
+        uv_rects = None
+        if use_hex_atlas or use_quad_atlas:
             left_bleed = td_p / "left_bleed.png"
             right_bleed = td_p / "right_bleed.png"
             if left_p and right_p:
-                _prepare_ortho_bleed(left_p, left_bleed, flip_h=False)
-                _prepare_ortho_bleed(right_p, right_bleed, flip_h=False)
+                _prepare_ortho_bleed(left_p, left_bleed, flip_h=False, remove_holes=eff_holes, erode_px=eff_erode, fill_mode=eff_fill)
+                _prepare_ortho_bleed(right_p, right_bleed, flip_h=False, remove_holes=eff_holes, erode_px=eff_erode, fill_mode=eff_fill)
             elif left_p:
-                _prepare_ortho_bleed(left_p, left_bleed, flip_h=False)
-                _prepare_ortho_bleed(left_p, right_bleed, flip_h=True)
+                _prepare_ortho_bleed(left_p, left_bleed, flip_h=False, remove_holes=eff_holes, erode_px=eff_erode, fill_mode=eff_fill)
+                _prepare_ortho_bleed(left_p, right_bleed, flip_h=True, remove_holes=eff_holes, erode_px=eff_erode, fill_mode=eff_fill)
             elif right_p:
-                _prepare_ortho_bleed(right_p, left_bleed, flip_h=True)
-                _prepare_ortho_bleed(right_p, right_bleed, flip_h=False)
+                _prepare_ortho_bleed(right_p, left_bleed, flip_h=True, remove_holes=eff_holes, erode_px=eff_erode, fill_mode=eff_fill)
+                _prepare_ortho_bleed(right_p, right_bleed, flip_h=False, remove_holes=eff_holes, erode_px=eff_erode, fill_mode=eff_fill)
             else:
-                _prepare_ortho_bleed(front_p, left_bleed, flip_h=False)
-                _prepare_ortho_bleed(front_p, right_bleed, flip_h=True)
-            _build_quad_atlas(front_bleed, back_bleed, left_bleed, right_bleed, final_atlas, int(tex_size), ps1_compat, style_name)
+                _prepare_ortho_bleed(front_p, left_bleed, flip_h=False, remove_holes=eff_holes, erode_px=eff_erode, fill_mode=eff_fill)
+                _prepare_ortho_bleed(front_p, right_bleed, flip_h=True, remove_holes=eff_holes, erode_px=eff_erode, fill_mode=eff_fill)
+            if use_hex_atlas and top_p:
+                top_bleed = td_p / "top_bleed.png"
+                _prepare_ortho_bleed(top_p, top_bleed, flip_h=False, remove_holes=eff_holes, erode_px=eff_erode, fill_mode=eff_fill)
+                uv_rects = _build_hex_atlas(front_bleed, back_bleed, left_bleed, right_bleed, top_bleed, final_atlas, int(tex_size), ps1_compat, style_name)
+            else:
+                _build_quad_atlas(front_bleed, back_bleed, left_bleed, right_bleed, final_atlas, int(tex_size), ps1_compat, style_name)
         else:
             _build_split_atlas(front_bleed, back_bleed, final_atlas, int(tex_size), ps1_compat, style_name)
 
         normal_atlas_out: Optional[Path] = None
         roughness_atlas_out: Optional[Path] = None
+        metallic_atlas_out: Optional[Path] = None
         if normal_p or normal_back_p:
             normal_atlas_out = Path(out_normal_atlas).resolve() if out_normal_atlas else (td_p / "normal_atlas.png")
             _build_normal_atlas(
@@ -916,18 +1150,22 @@ def project_bake(
                 normal_back_path=normal_back_p,
                 ref_back_path=back_p,
                 back_flip_h=back_flip_h,
+                has_top=use_hex_atlas,
             )
         if auto_pbr:
             need_auto_n = (normal_p is None and normal_back_p is None)
             if need_auto_n:
                 normal_atlas_out = Path(out_normal_atlas).resolve() if out_normal_atlas else (td_p / "normal_atlas.png")
             roughness_atlas_out = Path(out_roughness_atlas).resolve() if out_roughness_atlas else (td_p / "roughness_atlas.png")
+            metallic_atlas_out = Path(out_metallic_atlas).resolve() if out_metallic_atlas else (td_p / "metallic_atlas.png")
             _synthesize_auto_pbr(
                 albedo_atlas_path=final_atlas,
                 out_normal_atlas=normal_atlas_out if need_auto_n else None,
                 out_roughness_atlas=roughness_atlas_out,
+                out_metallic_atlas=metallic_atlas_out,
                 base_roughness=base_rough,
                 generate_normal=need_auto_n,
+                atlas_layout="hex" if use_hex_atlas else ("quad" if use_quad_atlas else "split"),
             )
 
         baked_tmp = (td_p / "baked.glb") if optimize else out_glb
@@ -940,8 +1178,10 @@ def project_bake(
                 "final_atlas_path": str(final_atlas),
                 "normal_atlas_path": str(normal_atlas_out) if normal_atlas_out else None,
                 "roughness_atlas_path": str(roughness_atlas_out) if roughness_atlas_out else None,
+                "metallic_atlas_path": str(metallic_atlas_out) if metallic_atlas_out else None,
                 "normal_strength": float(normal_strength),
                 "use_quad_atlas": use_quad_atlas,
+                "uv_rects": uv_rects,
                 "target_faces": int(target_faces),
                 "target_height": float(target_height),
                 "scale_mode": str(scale_mode),
@@ -1009,13 +1249,18 @@ def main() -> None:
     parser.add_argument("--back", default=None)
     parser.add_argument("--left", default=None)
     parser.add_argument("--right", default=None)
+    parser.add_argument("--top", default=None)
     parser.add_argument("--normal", default=None)
     parser.add_argument("--normal-back", default=None)
     parser.add_argument("--normal-mode", choices=["project", "uv"], default="project")
     parser.add_argument("--normal-strength", type=float, default=1.0)
     parser.add_argument("--out-normal-atlas", default=None)
     parser.add_argument("--out-roughness-atlas", default=None)
+    parser.add_argument("--out-metallic-atlas", default=None)
     parser.add_argument("--auto-pbr", action="store_true")
+    parser.add_argument("--keep-holes", action="store_true")
+    parser.add_argument("--erode-px", type=int, default=2, choices=[0, 1, 2, 3])
+    parser.add_argument("--hole-fill", choices=["voronoi", "inpaint"], default="voronoi")
     parser.add_argument("--style", choices=["pbr_clean", "hd_sculpt", "stylized", "lowpoly_flat", "ps1_retro", "pixel_3d"], default=None)
     parser.add_argument("--scale-mode", choices=["height", "longest", "grid"], default="height")
     parser.add_argument("--snap-grid", type=float, default=2.0)
@@ -1038,6 +1283,7 @@ def main() -> None:
         back_path=args.back,
         left_path=args.left,
         right_path=args.right,
+        top_path=args.top,
         normal_path=args.normal,
         normal_back_path=args.normal_back,
         normal_mode=args.normal_mode,
@@ -1045,6 +1291,7 @@ def main() -> None:
         auto_pbr=args.auto_pbr,
         out_normal_atlas=args.out_normal_atlas,
         out_roughness_atlas=args.out_roughness_atlas,
+        out_metallic_atlas=args.out_metallic_atlas,
         out_atlas=args.out_atlas,
         target_faces=args.target_faces,
         target_height=args.target_height,
@@ -1057,6 +1304,9 @@ def main() -> None:
         ps1=args.ps1,
         style=args.style,
         optimize=args.optimize,
+        remove_holes=not args.keep_holes,
+        erode_px=args.erode_px,
+        hole_fill=args.hole_fill,
         on_line=lambda ln: sys.stdout.write(ln),
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))
