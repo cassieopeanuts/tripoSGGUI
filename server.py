@@ -1338,7 +1338,7 @@ class StudioHandler(BaseHTTPRequestHandler):
             if front_axis not in ("-y", "+y", "-x", "+x"):
                 front_axis = "-y"
             uv_mode = str(body.get("uv_mode") or ("box" if mode in ("prop", "modular") else "front_back"))
-            if uv_mode not in ("front_back", "quad", "box"):
+            if uv_mode not in ("front_back", "quad", "box", "blend"):
                 uv_mode = "front_back"
             pivot = str(body.get("pivot") or ("wrist" if mode == "hand" else "bottom"))
             if pivot not in ("bottom", "center", "handle", "wrist"):
@@ -1487,7 +1487,7 @@ class StudioHandler(BaseHTTPRequestHandler):
             if front_axis not in ("-y", "+y", "-x", "+x"):
                 front_axis = "-y"
             uv_mode = str(body.get("uv_mode") or ("box" if mode in ("prop", "modular") else "front_back"))
-            if uv_mode not in ("front_back", "quad", "box"):
+            if uv_mode not in ("front_back", "quad", "box", "blend"):
                 uv_mode = "front_back"
             pivot = str(body.get("pivot") or ("wrist" if mode == "hand" else "bottom"))
             if pivot not in ("bottom", "center", "handle", "wrist"):

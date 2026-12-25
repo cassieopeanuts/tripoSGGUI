@@ -239,6 +239,11 @@ class TestMeshRepairContract(unittest.TestCase):
         self.assertNotIn("BakePlanar", script)
         self.assertNotIn('decimate_type = "DISSOLVE"', script)
 
+    def test_seamless_blend_mode_wired(self) -> None:
+        self.assertTrue(callable(getattr(baker, "_build_seamless_blend_atlas", None)))
+        self.assertIn("smart_project", baker._BLENDER_BAKE_SCRIPT)
+        self.assertIn("BLEND_UNWRAP_JSON=", baker._BLENDER_BAKE_SCRIPT)
+
 
 if __name__ == "__main__":
     unittest.main()

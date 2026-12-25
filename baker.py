@@ -678,6 +678,204 @@ def _build_normal_atlas(
     Image.fromarray(atlas, mode="RGB").save(out_normal_atlas, format="PNG")
 
 
+def _build_seamless_blend_atlas(
+    geom_npz: Path,
+    view_paths: Dict[str, Path],
+    out_atlas: Path,
+    tex_size: int,
+    ps1: bool,
+    style_name: str = "",
+) -> None:
+    """Bake a single seamless multi-view texture onto Smart-UV-Project islands.
+
+    Uses smooth cosine-power normal weighting, orthographic Z-buffer visibility checks
+    (preventing bleed-through from occluded limbs/bodies), and soft Telea inpainting
+    across narrow grazing side-seam strips so Front+Back models avoid zig-zag seams
+    and horizontal barcode stretching.
+    """
+    import cv2
+    import numpy as np
+    from PIL import Image
+
+    with np.load(str(geom_npz)) as data:
+        tri_pos = data["tri_pos"].astype(np.float32)  # (T, 3, 3)
+        tri_nrm = data["tri_nrm"].astype(np.float32)  # (T, 3, 3)
+        tri_uv = data["tri_uv"].astype(np.float32)    # (T, 3, 2)
+        bmin = data["bmin"].astype(np.float32)
+        bmax = data["bmax"].astype(np.float32)
+    span = np.maximum(1e-5, bmax - bmin)
+
+    H = W = max(64, int(tex_size))
+    T = int(tri_pos.shape[0])
+
+    # 1. Rasterize Smart UV triangles into tri_id buffer via OpenCV C++
+    uv_px = np.empty_like(tri_uv)
+    uv_px[..., 0] = np.clip(tri_uv[..., 0], 0.0, 1.0) * (W - 1)
+    uv_px[..., 1] = np.clip(1.0 - tri_uv[..., 1], 0.0, 1.0) * (H - 1)
+    tri_id = np.full((H, W), -1, dtype=np.int32)
+    pts_int = np.rint(uv_px).astype(np.int32)
+    for ti in range(T):
+        cv2.fillConvexPoly(tri_id, pts_int[ti], ti)
+
+    ys, xs = np.nonzero(tri_id >= 0)
+    if len(xs) == 0:
+        Image.new("RGB", (W, H), (128, 128, 128)).save(out_atlas)
+        return
+
+    tids = tri_id[ys, xs]
+    p0 = uv_px[tids, 0]
+    p1 = uv_px[tids, 1]
+    p2 = uv_px[tids, 2]
+    px = np.stack([xs.astype(np.float32), ys.astype(np.float32)], axis=1)
+
+    v0 = p1 - p0
+    v1 = p2 - p0
+    v2 = px - p0
+    denom = v0[:, 0] * v1[:, 1] - v1[:, 0] * v0[:, 1]
+    safe = np.where(np.abs(denom) > 1e-8, denom, 1.0)
+    w1 = (v2[:, 0] * v1[:, 1] - v1[:, 0] * v2[:, 1]) / safe
+    w2 = (v0[:, 0] * v2[:, 1] - v2[:, 0] * v0[:, 1]) / safe
+    w0 = 1.0 - w1 - w2
+    w0 = np.clip(w0, 0.0, 1.0)
+    w1 = np.clip(w1, 0.0, 1.0)
+    w2 = np.clip(w2, 0.0, 1.0)
+    wsum = np.maximum(1e-8, w0 + w1 + w2)
+    w0 /= wsum
+    w1 /= wsum
+    w2 /= wsum
+
+    # Smooth interpolated world position & unit normal per covered texel
+    pos = (
+        w0[:, None] * tri_pos[tids, 0]
+        + w1[:, None] * tri_pos[tids, 1]
+        + w2[:, None] * tri_pos[tids, 2]
+    )
+    nrm = (
+        w0[:, None] * tri_nrm[tids, 0]
+        + w1[:, None] * tri_nrm[tids, 1]
+        + w2[:, None] * tri_nrm[tids, 2]
+    )
+    nrm_len = np.maximum(1e-6, np.linalg.norm(nrm, axis=1, keepdims=True))
+    nrm /= nrm_len
+
+    # Normalized [0, 1] bbox coords
+    nx = np.clip((pos[:, 0] - bmin[0]) / span[0], 0.0, 1.0)
+    ny = np.clip((pos[:, 1] - bmin[1]) / span[1], 0.0, 1.0)
+    nz = np.clip((pos[:, 2] - bmin[2]) / span[2], 0.0, 1.0)
+
+    # Triangle normalized coords for fast Z-buffer visibility checks
+    tnx = np.clip((tri_pos[..., 0] - bmin[0]) / span[0], 0.0, 1.0)
+    tny = np.clip((tri_pos[..., 1] - bmin[1]) / span[1], 0.0, 1.0)
+    tnz = np.clip((tri_pos[..., 2] - bmin[2]) / span[2], 0.0, 1.0)
+
+    has_side = ("left" in view_paths) or ("right" in view_paths)
+    Z = 256
+
+    def _build_zbuf(tu: np.ndarray, tv: np.ndarray, td: np.ndarray) -> np.ndarray:
+        # Fast painter's-order back-to-front orthographic depth buffer (smallest td = closest)
+        order = np.argsort(-td.mean(axis=1))
+        zbuf = np.ones((Z, Z), dtype=np.float32)
+        pts = np.empty((T, 3, 2), dtype=np.int32)
+        pts[..., 0] = np.clip(np.rint(tu * (Z - 1)), 0, Z - 1).astype(np.int32)
+        pts[..., 1] = np.clip(np.rint(tv * (Z - 1)), 0, Z - 1).astype(np.int32)
+        dmean = td.mean(axis=1).astype(np.float32)
+        for ti in order:
+            cv2.fillConvexPoly(zbuf, pts[ti], float(dmean[ti]))
+        return zbuf
+
+    # View specs: (name, outward_cam_dir, u_tex, v_tex, depth_tex, tu_tri, tv_tri, td_tri)
+    specs = [
+        ("front", np.array([0.0, -1.0, 0.0], np.float32), nx, 1.0 - nz, ny, tnx, 1.0 - tnz, tny),
+        ("back",  np.array([0.0,  1.0, 0.0], np.float32), nx, 1.0 - nz, 1.0 - ny, tnx, 1.0 - tnz, 1.0 - tny),
+        ("left",  np.array([ 1.0, 0.0, 0.0], np.float32), ny, 1.0 - nz, 1.0 - nx, tny, 1.0 - tnz, 1.0 - tnx),
+        ("right", np.array([-1.0, 0.0, 0.0], np.float32), 1.0 - ny, 1.0 - nz, nx, 1.0 - tny, 1.0 - tnz, tnx),
+        ("top",   np.array([0.0,  0.0, 1.0], np.float32), nx, 1.0 - ny, 1.0 - nz, tnx, 1.0 - tny, 1.0 - tnz),
+    ]
+
+    accum_rgb = np.zeros((len(xs), 3), dtype=np.float32)
+    accum_w = np.zeros((len(xs),), dtype=np.float32)
+    best_vis_dot = np.full((len(xs),), -1.0, dtype=np.float32)
+    dot_floor = 0.20 if not has_side else 0.06
+    power = 3.2 if not has_side else 4.0
+
+    for name, cdir, u_v, v_v, d_v, tu_t, tv_t, td_t in specs:
+        vp = view_paths.get(name)
+        if not vp or not Path(vp).is_file():
+            continue
+        v_img = np.asarray(Image.open(vp).convert("RGB"), dtype=np.uint8)
+        vh, vw = v_img.shape[:2]
+        fx = np.clip(u_v * (vw - 1), 0.0, float(vw - 1))
+        fy = np.clip(v_v * (vh - 1), 0.0, float(vh - 1))
+        x0 = fx.astype(np.int32)
+        y0 = fy.astype(np.int32)
+        x1 = np.minimum(x0 + 1, vw - 1)
+        y1 = np.minimum(y0 + 1, vh - 1)
+        dx_f = (fx - x0)[:, None]
+        dy_f = (fy - y0)[:, None]
+        sampled = (
+            v_img[y0, x0].astype(np.float32) * ((1.0 - dx_f) * (1.0 - dy_f))
+            + v_img[y0, x1].astype(np.float32) * (dx_f * (1.0 - dy_f))
+            + v_img[y1, x0].astype(np.float32) * ((1.0 - dx_f) * dy_f)
+            + v_img[y1, x1].astype(np.float32) * (dx_f * dy_f)
+        )
+
+        raw_dot = nrm @ cdir
+        zbuf = _build_zbuf(tu_t, tv_t, td_t)
+        zy = np.clip(np.rint(v_v * (Z - 1)).astype(np.int32), 0, Z - 1)
+        zx = np.clip(np.rint(u_v * (Z - 1)).astype(np.int32), 0, Z - 1)
+        # Allow small bias so self-surface curvature & thin ears stay visible
+        vis = (d_v <= zbuf[zy, zx] + 0.065).astype(np.float32)
+
+        eff_dot = np.where(vis > 0.5, raw_dot, raw_dot - 0.5)
+        best_vis_dot = np.maximum(best_vis_dot, eff_dot)
+
+        w = np.power(np.maximum(0.0, raw_dot + dot_floor), power) * (0.04 + 0.96 * vis)
+        accum_rgb += sampled * w[:, None]
+        accum_w += w
+
+    blended = np.clip(accum_rgb / np.maximum(1e-6, accum_w[:, None]), 0.0, 255.0).astype(np.uint8)
+
+    atlas = np.zeros((H, W, 3), dtype=np.uint8)
+    cov = np.zeros((H, W), dtype=bool)
+    atlas[ys, xs] = blended
+    cov[ys, xs] = True
+
+    # Voronoi-pad uncovered UV gutters BEFORE seam inpainting so dark gutters never bleed in
+    inv_cov = (~cov).astype(np.uint8)
+    if inv_cov.any():
+        _, labels = cv2.distanceTransformWithLabels(inv_cov, cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL)
+        lut = np.zeros((int(labels.max()) + 1, 3), dtype=np.uint8)
+        lut[labels[cov]] = atlas[cov]
+        atlas = lut[labels]
+
+    # Softly bridge narrow grazing side-seam strips with Telea inpainting to eliminate barcode stretch
+    graze_thresh = 0.26 if not has_side else 0.14
+    fade_end = 0.38 if not has_side else 0.24
+    graze_px = best_vis_dot < graze_thresh
+    if graze_px.any() and (~graze_px).any():
+        graze_mask = np.zeros((H, W), dtype=np.uint8)
+        graze_mask[ys[graze_px], xs[graze_px]] = 255
+        graze_mask = cv2.dilate(graze_mask, np.ones((3, 3), np.uint8), iterations=1)
+        inpainted = cv2.inpaint(atlas, graze_mask, inpaintRadius=8, flags=cv2.INPAINT_TELEA).astype(np.float32)
+        alpha_v = np.clip((fade_end - best_vis_dot) / max(1e-4, fade_end - graze_thresh), 0.0, 1.0)
+        # Smoothstep for invisible blend boundary
+        alpha_v = (alpha_v * alpha_v * (3.0 - 2.0 * alpha_v))[:, None]
+        cur_f = atlas[ys, xs].astype(np.float32)
+        atlas[ys, xs] = np.clip(cur_f * (1.0 - alpha_v) + inpainted[ys, xs] * alpha_v, 0.0, 255.0).astype(np.uint8)
+
+        # Re-pad gutters cleanly after seam smoothing
+        if inv_cov.any():
+            _, labels = cv2.distanceTransformWithLabels(inv_cov, cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL)
+            lut = np.zeros((int(labels.max()) + 1, 3), dtype=np.uint8)
+            lut[labels[cov]] = atlas[cov]
+            atlas = lut[labels]
+
+    eff_style = style_name or ("ps1_retro" if ps1 else "pbr_clean")
+    atlas = _apply_style_post(atlas, eff_style)
+    out_atlas.parent.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(atlas, mode="RGB").save(out_atlas)
+
+
 _BLENDER_BAKE_SCRIPT = r"""
 import bpy, bmesh, json, math, os, sys
 from collections import deque
@@ -962,6 +1160,53 @@ uv_mode = str(cfg.get("uv_mode", "front_back"))
 use_quad_atlas = bool(cfg.get("use_quad_atlas", False))
 uv_rects = cfg.get("uv_rects") or None
 
+if uv_mode == "blend" and cfg.get("blend_geom_npz"):
+    import numpy as np
+    bpy.ops.object.select_all(action="DESELECT")
+    obj.select_set(True)
+    bpy.context.view_layer.objects.active = obj
+    bpy.ops.object.mode_set(mode="EDIT")
+    bpy.ops.mesh.select_all(action="SELECT")
+    bpy.ops.uv.smart_project(angle_limit=math.radians(66.0), island_margin=0.008, scale_to_bounds=True)
+    bpy.ops.object.mode_set(mode="OBJECT")
+    mesh = obj.data
+    uv_layer = mesh.uv_layers.active.data
+    n_polys = len(mesh.polygons)
+    tri_pos = np.empty((n_polys, 3, 3), dtype=np.float32)
+    tri_nrm = np.empty((n_polys, 3, 3), dtype=np.float32)
+    tri_uv = np.empty((n_polys, 3, 2), dtype=np.float32)
+    verts = mesh.vertices
+    loops = mesh.loops
+    for pi, poly in enumerate(mesh.polygons):
+        lis = poly.loop_indices
+        for k in range(3):
+            li = lis[k]
+            v = verts[loops[li].vertex_index]
+            tri_pos[pi, k] = (v.co.x, v.co.y, v.co.z)
+            # Use smooth vertex normal for seamless cross-view blending (even on flat-shaded styles)
+            tri_nrm[pi, k] = (v.normal.x, v.normal.y, v.normal.z)
+            uv = uv_layer[li].uv
+            tri_uv[pi, k] = (uv[0], uv[1])
+    np.savez(
+        cfg["blend_geom_npz"],
+        tri_pos=tri_pos,
+        tri_nrm=tri_nrm,
+        tri_uv=tri_uv,
+        bmin=np.array([min_x, min_y, min_z], dtype=np.float32),
+        bmax=np.array([max_x, max_y, max_z], dtype=np.float32),
+    )
+    bpy.ops.wm.save_as_mainfile(filepath=cfg["pre_blend_path"])
+    print("BLEND_UNWRAP_JSON=" + json.dumps({
+        "faces": n_polys,
+        "verts": len(verts),
+        "mesh_repair_used": repair_used,
+        "raw_fill": round(raw_fill, 4),
+        "raw_non_manifold": raw_nm,
+        "out_non_manifold": out_nm,
+        "out_boundary": out_bd,
+    }), flush=True)
+    sys.exit(0)
+
 for poly in mesh.polygons:
     anx, any_, anz = abs(poly.normal.x), abs(poly.normal.y), abs(poly.normal.z)
     if uv_rects:
@@ -1129,6 +1374,117 @@ print("BAKE_RESULT_JSON=" + json.dumps({
 }), flush=True)
 """
 
+_BLENDER_FINALIZE_BLEND_SCRIPT = r"""
+import bpy, json, os, sys
+
+cfg_path = sys.argv[sys.argv.index("--") + 1]
+with open(cfg_path, "r", encoding="utf-8") as f:
+    cfg = json.load(f)
+
+bpy.ops.wm.open_mainfile(filepath=cfg["pre_blend_path"])
+obj = [o for o in bpy.context.scene.objects if o.type == "MESH"][0]
+ps1_mode = bool(cfg.get("ps1", False))
+style_name = str(cfg.get("style") or ("ps1_retro" if ps1_mode else "pbr_clean"))
+STYLE_CFG = {
+    "pbr_clean":    (False, "Linear",  0.62),
+    "hd_sculpt":    (False, "Linear",  0.55),
+    "stylized":     (False, "Linear",  0.78),
+    "lowpoly_flat": (True,  "Linear",  0.72),
+    "ps1_retro":    (True,  "Closest", 0.88),
+    "pixel_3d":     (True,  "Closest", 0.82),
+}
+flat_shade, tex_interp, base_rough = STYLE_CFG.get(style_name, STYLE_CFG["pbr_clean"])
+
+final_img = bpy.data.images.load(cfg["final_atlas_path"], check_existing=False)
+final_img.colorspace_settings.name = "sRGB"
+final_img.pack()
+
+mat = bpy.data.materials.new(name=f"TripoSG_{style_name}")
+mat.use_nodes = True
+mnt = mat.node_tree
+bsdf = mnt.nodes.get("Principled BSDF")
+if bsdf is None:
+    mnt.nodes.clear()
+    out_m = mnt.nodes.new("ShaderNodeOutputMaterial")
+    bsdf = mnt.nodes.new("ShaderNodeBsdfPrincipled")
+    mnt.links.new(bsdf.outputs["BSDF"], out_m.inputs["Surface"])
+
+tex_node = mnt.nodes.new("ShaderNodeTexImage")
+tex_node.image = final_img
+tex_node.interpolation = tex_interp
+tex_node.extension = "EXTEND"
+mnt.links.new(tex_node.outputs["Color"], bsdf.inputs["Base Color"])
+bsdf.inputs["Roughness"].default_value = base_rough
+bsdf.inputs["Metallic"].default_value = 0.05
+
+roughness_atlas_path = cfg.get("roughness_atlas_path")
+if roughness_atlas_path and os.path.isfile(roughness_atlas_path):
+    r_img = bpy.data.images.load(roughness_atlas_path, check_existing=False)
+    r_img.colorspace_settings.name = "Non-Color"
+    r_img.pack()
+    r_tex = mnt.nodes.new("ShaderNodeTexImage")
+    r_tex.image = r_img
+    r_tex.interpolation = "Linear"
+    r_tex.extension = "EXTEND"
+    mnt.links.new(r_tex.outputs["Color"], bsdf.inputs["Roughness"])
+
+metallic_atlas_path = cfg.get("metallic_atlas_path")
+if metallic_atlas_path and os.path.isfile(metallic_atlas_path):
+    m_img = bpy.data.images.load(metallic_atlas_path, check_existing=False)
+    m_img.colorspace_settings.name = "Non-Color"
+    m_img.pack()
+    m_tex = mnt.nodes.new("ShaderNodeTexImage")
+    m_tex.image = m_img
+    m_tex.interpolation = "Linear"
+    m_tex.extension = "EXTEND"
+    mnt.links.new(m_tex.outputs["Color"], bsdf.inputs["Metallic"])
+
+normal_atlas_path = cfg.get("normal_atlas_path")
+normal_strength = max(0.0, min(2.0, float(cfg.get("normal_strength", 1.0))))
+if normal_atlas_path and os.path.isfile(normal_atlas_path):
+    n_img = bpy.data.images.load(normal_atlas_path, check_existing=False)
+    n_img.colorspace_settings.name = "Non-Color"
+    n_img.pack()
+    n_tex = mnt.nodes.new("ShaderNodeTexImage")
+    n_tex.image = n_img
+    n_tex.interpolation = "Linear"
+    n_tex.extension = "EXTEND"
+    n_map = mnt.nodes.new("ShaderNodeNormalMap")
+    n_map.space = "TANGENT"
+    n_map.inputs["Strength"].default_value = normal_strength
+    mnt.links.new(n_tex.outputs["Color"], n_map.inputs["Color"])
+    mnt.links.new(n_map.outputs["Normal"], bsdf.inputs["Normal"])
+
+obj.data.materials.clear()
+obj.data.materials.append(mat)
+
+out_glb = cfg["out_glb"]
+os.makedirs(os.path.dirname(os.path.abspath(out_glb)), exist_ok=True)
+bpy.ops.export_scene.gltf(
+    filepath=out_glb,
+    export_format="GLB",
+    export_yup=True,
+    export_apply=True,
+    export_texcoords=True,
+    export_normals=True,
+    export_materials="EXPORT",
+)
+print("BAKE_RESULT_JSON=" + json.dumps({
+    "out": out_glb,
+    "faces": len(obj.data.polygons),
+    "verts": len(obj.data.vertices),
+    "tex_size": int(cfg.get("tex_size", 512)),
+    "ps1": ps1_mode,
+    "uv_mode": "blend",
+    "pivot": str(cfg.get("pivot", "bottom")),
+    "mesh_repair_used": cfg.get("mesh_repair_used"),
+    "raw_fill": cfg.get("raw_fill"),
+    "raw_non_manifold": cfg.get("raw_non_manifold"),
+    "out_non_manifold": cfg.get("out_non_manifold"),
+    "out_boundary": cfg.get("out_boundary"),
+}), flush=True)
+"""
+
 
 def optimize_glb(in_glb: Path, out_glb: Path, on_line: Optional[Callable[[str], None]] = None) -> bool:
     gp = _locate_gltfpack()
@@ -1213,8 +1569,9 @@ def project_bake(
     eff_fill = "inpaint" if str(hole_fill).lower() == "inpaint" else "voronoi"
     eff_erode = max(0, min(3, int(erode_px)))
     eff_holes = bool(remove_holes)
-    use_hex_atlas = bool(top_p)
-    use_quad_atlas = bool(left_p or right_p or uv_mode == "quad") and not use_hex_atlas
+    use_blend_mode = (str(uv_mode) == "blend")
+    use_hex_atlas = bool(top_p) and not use_blend_mode
+    use_quad_atlas = bool(left_p or right_p or uv_mode == "quad") and not use_hex_atlas and not use_blend_mode
     style_name = str(style) if style else ("ps1_retro" if ps1 else "pbr_clean")
     ps1_compat = (style_name == "ps1_retro")
     base_rough_map = {
@@ -1235,7 +1592,21 @@ def project_bake(
         final_atlas = Path(out_atlas).resolve() if out_atlas else (td_p / "atlas.png")
         final_atlas.parent.mkdir(parents=True, exist_ok=True)
         uv_rects = None
-        if use_hex_atlas or use_quad_atlas:
+        blend_view_paths: Dict[str, Path] = {"front": front_bleed, "back": back_bleed}
+        if use_blend_mode:
+            if left_p:
+                left_bleed = td_p / "left_bleed.png"
+                _prepare_ortho_bleed(left_p, left_bleed, flip_h=False, remove_holes=eff_holes, erode_px=eff_erode, fill_mode=eff_fill)
+                blend_view_paths["left"] = left_bleed
+            if right_p:
+                right_bleed = td_p / "right_bleed.png"
+                _prepare_ortho_bleed(right_p, right_bleed, flip_h=False, remove_holes=eff_holes, erode_px=eff_erode, fill_mode=eff_fill)
+                blend_view_paths["right"] = right_bleed
+            if top_p:
+                top_bleed = td_p / "top_bleed.png"
+                _prepare_ortho_bleed(top_p, top_bleed, flip_h=False, remove_holes=eff_holes, erode_px=eff_erode, fill_mode=eff_fill)
+                blend_view_paths["top"] = top_bleed
+        elif use_hex_atlas or use_quad_atlas:
             left_bleed = td_p / "left_bleed.png"
             right_bleed = td_p / "right_bleed.png"
             if left_p and right_p:
@@ -1258,6 +1629,148 @@ def project_bake(
                 _build_quad_atlas(front_bleed, back_bleed, left_bleed, right_bleed, final_atlas, int(tex_size), ps1_compat, style_name)
         else:
             _build_split_atlas(front_bleed, back_bleed, final_atlas, int(tex_size), ps1_compat, style_name)
+
+        if use_blend_mode:
+            # 2-pass Smart UV + smooth cosine-weighted multi-view blend + grazing seam inpaint
+            geom_npz = td_p / "blend_geom.npz"
+            pre_blend = td_p / "mesh_pre.blend"
+            baked_tmp = (td_p / "baked.glb") if optimize else out_glb
+            cfg_file = td_p / "bake_cfg.json"
+            scr_file = td_p / "bake_run.py"
+            cfg_file.write_text(
+                json.dumps({
+                    "in_glb": str(in_glb),
+                    "out_glb": str(baked_tmp),
+                    "final_atlas_path": str(final_atlas),
+                    "target_faces": int(target_faces),
+                    "target_height": float(target_height),
+                    "scale_mode": str(scale_mode),
+                    "snap_grid": float(snap_grid),
+                    "tex_size": int(tex_size),
+                    "uv_mode": "blend",
+                    "pivot": str(pivot),
+                    "front_axis": str(front_axis),
+                    "ps1": ps1_compat,
+                    "style": style_name,
+                    "mesh_repair": str(mesh_repair or "auto").lower(),
+                    "blend_geom_npz": str(geom_npz),
+                    "pre_blend_path": str(pre_blend),
+                }),
+                encoding="utf-8",
+            )
+            scr_file.write_text(_BLENDER_BAKE_SCRIPT, encoding="utf-8")
+            cmd1 = [blender, "-b", "-t", "4", "--factory-startup", "--python", str(scr_file), "--", str(cfg_file)]
+            if on_line:
+                on_line("$ " + " ".join(cmd1) + "\n")
+            kw: Dict[str, Any] = {
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.STDOUT,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "bufsize": 1,
+            }
+            if os.name == "nt":
+                kw["creationflags"] = getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x00004000)
+            proc = subprocess.Popen(cmd1, **kw)
+            if on_proc:
+                on_proc(proc)
+            unwrap_info: Dict[str, Any] = {}
+            try:
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    if line.startswith("BLEND_UNWRAP_JSON="):
+                        try:
+                            unwrap_info = json.loads(line[len("BLEND_UNWRAP_JSON="):].strip())
+                        except json.JSONDecodeError:
+                            pass
+                    if on_line:
+                        on_line(line)
+                rc1 = proc.wait()
+            finally:
+                if on_proc:
+                    on_proc(None)
+            if rc1 != 0 or not geom_npz.is_file() or not pre_blend.is_file():
+                raise RuntimeError(f"Blender Smart UV unwrap failed (exit={rc1}).")
+
+            if on_line:
+                on_line(f"[BAKE] Blending {len(blend_view_paths)} view(s) onto {tex_size}x{tex_size} Smart UV atlas...\n")
+            _build_seamless_blend_atlas(
+                geom_npz=geom_npz,
+                view_paths=blend_view_paths,
+                out_atlas=final_atlas,
+                tex_size=int(tex_size),
+                ps1=ps1_compat,
+                style_name=style_name,
+            )
+
+            normal_atlas_out: Optional[Path] = None
+            roughness_atlas_out: Optional[Path] = None
+            metallic_atlas_out: Optional[Path] = None
+            if auto_pbr:
+                normal_atlas_out = Path(out_normal_atlas).resolve() if out_normal_atlas else (td_p / "normal_atlas.png")
+                roughness_atlas_out = Path(out_roughness_atlas).resolve() if out_roughness_atlas else (td_p / "roughness_atlas.png")
+                metallic_atlas_out = Path(out_metallic_atlas).resolve() if out_metallic_atlas else (td_p / "metallic_atlas.png")
+                _synthesize_auto_pbr(
+                    albedo_atlas_path=final_atlas,
+                    out_normal_atlas=normal_atlas_out,
+                    out_roughness_atlas=roughness_atlas_out,
+                    out_metallic_atlas=metallic_atlas_out,
+                    base_roughness=base_rough,
+                    generate_normal=True,
+                    atlas_layout="single",
+                )
+
+            cfg2 = td_p / "bake_fin_cfg.json"
+            scr2 = td_p / "bake_fin.py"
+            cfg2.write_text(
+                json.dumps({
+                    "pre_blend_path": str(pre_blend),
+                    "out_glb": str(baked_tmp),
+                    "final_atlas_path": str(final_atlas),
+                    "normal_atlas_path": str(normal_atlas_out) if normal_atlas_out else None,
+                    "roughness_atlas_path": str(roughness_atlas_out) if roughness_atlas_out else None,
+                    "metallic_atlas_path": str(metallic_atlas_out) if metallic_atlas_out else None,
+                    "normal_strength": float(normal_strength),
+                    "tex_size": int(tex_size),
+                    "pivot": str(pivot),
+                    "ps1": ps1_compat,
+                    "style": style_name,
+                    **unwrap_info,
+                }),
+                encoding="utf-8",
+            )
+            scr2.write_text(_BLENDER_FINALIZE_BLEND_SCRIPT, encoding="utf-8")
+            cmd2 = [blender, "-b", "-t", "4", "--factory-startup", "--python", str(scr2), "--", str(cfg2)]
+            if on_line:
+                on_line("$ " + " ".join(cmd2) + "\n")
+            proc2 = subprocess.Popen(cmd2, **kw)
+            if on_proc:
+                on_proc(proc2)
+            res_json: Optional[Dict[str, Any]] = None
+            try:
+                assert proc2.stdout is not None
+                for line in proc2.stdout:
+                    if line.startswith("BAKE_RESULT_JSON="):
+                        try:
+                            res_json = json.loads(line[len("BAKE_RESULT_JSON="):].strip())
+                        except json.JSONDecodeError:
+                            pass
+                    if on_line:
+                        on_line(line)
+                rc = proc2.wait()
+            finally:
+                if on_proc:
+                    on_proc(None)
+            if rc != 0 or not baked_tmp.is_file():
+                raise RuntimeError(f"Blender blend-finalize failed (exit={rc}).")
+
+            if optimize:
+                optimize_glb(baked_tmp, out_glb, on_line=on_line)
+
+            info = res_json or {"out": str(out_glb)}
+            info["bytes"] = out_glb.stat().st_size
+            return info
 
         normal_atlas_out: Optional[Path] = None
         roughness_atlas_out: Optional[Path] = None
@@ -1396,7 +1909,7 @@ def main() -> None:
     parser.add_argument("--target-faces", type=int, default=8000)
     parser.add_argument("--target-height", type=float, default=1.75)
     parser.add_argument("--tex-size", type=int, default=512)
-    parser.add_argument("--uv-mode", choices=["front_back", "quad", "box"], default="front_back")
+    parser.add_argument("--uv-mode", choices=["front_back", "quad", "box", "blend"], default="front_back")
     parser.add_argument("--pivot", choices=["bottom", "center", "handle", "wrist"], default="bottom")
     parser.add_argument("--front-axis", choices=["-y", "+y", "-x", "+x"], default="-y")
     parser.add_argument("--ps1", action="store_true")
