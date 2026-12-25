@@ -127,6 +127,23 @@ class TestMaskExtraction(unittest.TestCase):
         self.assertGreaterEqual(counts[1], counts[2])
         self.assertGreaterEqual(counts[2], counts[3])
 
+    def test_thin_dark_outline_and_sign_bracket_preserved(self) -> None:
+        img = np.full((120, 120, 3), 255, dtype=np.uint8)
+        # 1px near-white anti-alias fringe around a 3px dark iron bracket + hanging wooden sign
+        img[29:34, 20:90] = (218, 218, 218)
+        img[30:33, 20:90] = (28, 26, 24)
+        # Chain loop with a tiny enclosed pure-white 3x3 hole
+        img[33:42, 42:49] = (32, 32, 32)
+        img[36:39, 44:47] = (255, 255, 255)
+        # Solid wooden sign
+        img[42:72, 30:75] = (112, 78, 48)
+        p = _save_img(img, self.td / "sign.png")
+        _rgb, fg = baker._extract_fg_mask(p, remove_holes=True, erode_px=2)
+        self.assertTrue(bool(fg[31, 60]), "Thin 3px dark bracket must NOT be eroded away")
+        self.assertTrue(bool(fg[56, 52]), "Hanging wooden sign must remain foreground")
+        self.assertFalse(bool(fg[29, 60]), "Near-white anti-alias fringe should be trimmed")
+        self.assertFalse(bool(fg[37, 45]), "Tiny enclosed pure-white chain-link gap should be removed")
+
     def test_return_info_diagnostics(self) -> None:
         p = _save_img(_make_spoked_wheel((255, 0, 255)), self.td / "info_chroma.png")
         _rgb, _fg, info = baker._extract_fg_mask(p, remove_holes=True, erode_px=2, return_info=True)
@@ -211,6 +228,16 @@ class TestBleedAtlasAndPBR(unittest.TestCase):
         self.assertGreater(int(arr[128, 192, 0]), 200) # Right yellow
         self.assertGreater(int(arr[216, 64, 1]), 200)  # Top cyan
         self.assertLess(int(arr[216, 192, 1]), int(arr[216, 64, 1])) # Bottom darkened top
+
+
+class TestMeshRepairContract(unittest.TestCase):
+    def test_bake_script_uses_adaptive_watertight_repair_without_dissolve(self) -> None:
+        script = baker._BLENDER_BAKE_SCRIPT
+        self.assertIn("BakeVoxelRemesh", script)
+        self.assertIn("BakeSolidify", script)
+        self.assertIn("mesh_repair_used", script)
+        self.assertNotIn("BakePlanar", script)
+        self.assertNotIn('decimate_type = "DISSOLVE"', script)
 
 
 if __name__ == "__main__":

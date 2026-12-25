@@ -43,10 +43,11 @@ def _locate_gltfpack() -> Optional[str]:
 def _extract_fg_mask(
     img_path: Path,
     remove_holes: bool = True,
-    erode_px: int = 2,
+    erode_px: int = 1,
     return_info: bool = False,
 ):
-    """Return (rgb, fg_mask[, info]) using alpha, 4-corner backdrop detection, and optional flat interior-hole removal."""
+    """Return (rgb, fg_mask[, info]) using alpha, 4-corner backdrop detection,
+    optional flat interior-hole removal, and color-aware boundary de-fringing."""
     import cv2
     import numpy as np
     from PIL import Image
@@ -60,15 +61,21 @@ def _extract_fg_mask(
     if has_alpha:
         fg = alpha > 24
         er_applied = 0
-        if erode_px > 0:
+        if erode_px > 0 and fg.any():
             kernel = np.ones((3, 3), np.uint8)
             base_sum = int(fg.sum())
-            for k in range(min(erode_px, 2), 0, -1):
-                fg_er = cv2.erode(fg.astype(np.uint8), kernel, iterations=k) > 0
-                if int(fg_er.sum()) >= int(0.55 * base_sum):
-                    fg = fg_er
-                    er_applied = k
+            for _ in range(erode_px):
+                fg_in = cv2.erode(fg.astype(np.uint8), kernel, iterations=1) > 0
+                border = fg & (~fg_in)
+                # Only peel semi-transparent anti-alias halo pixels; keep crisp opaque edges intact.
+                fringe = border & (alpha < 215)
+                if not fringe.any():
                     break
+                fg_next = fg & (~fringe)
+                if int(fg_next.sum()) < int(0.55 * base_sum):
+                    break
+                fg = fg_next
+                er_applied += 1
         if return_info:
             return rgb, fg, {
                 "bg_mode": "alpha",
@@ -127,11 +134,23 @@ def _extract_fg_mask(
                 tight_bg = tight_bg & (sat <= 12)
             n_cc, cc_lbl, cc_stats, _ = cv2.connectedComponentsWithStats(tight_bg.astype(np.uint8), connectivity=4)
             k3 = np.ones((3, 3), np.uint8)
+            rgb_min = rgb.min(axis=2)
             for cid in range(1, n_cc):
                 area = int(cc_stats[cid, cv2.CC_STAT_AREA])
-                if area < 12:
+                if area < 2:
                     continue
                 cmask = cc_lbl == cid
+                if area < 12:
+                    # Tiny enclosed gaps (e.g. chain links / rope loops): only remove if pure flat white
+                    # surrounded by clearly darker pixels so tiny specular highlights stay intact.
+                    if not is_white_bg:
+                        continue
+                    if float(np.max(diff[cmask])) > 6.0 or float(np.max(sat[cmask])) > 6 or int(rgb_min[cmask].min()) < 246:
+                        continue
+                    ring = (cv2.dilate(cmask.astype(np.uint8), k3, iterations=1) > 0) & (~cmask)
+                    if ring.any() and float(np.median(gray[ring])) < 205.0:
+                        bg_holes |= cmask
+                    continue
                 if area >= 64:
                     core = cv2.erode(cmask.astype(np.uint8), k3, iterations=1) > 0
                     if not core.any():
@@ -148,13 +167,26 @@ def _extract_fg_mask(
     fg_sum = int(fg.sum())
     er_applied = 0
     if erode_px > 0 and fg_sum > 0:
+        # Color-aware boundary de-fringing: peel ONLY halo pixels blended toward the backdrop color,
+        # preserving dark ink outlines, thin iron brackets, arrows, chains, and colored details.
         kernel = np.ones((3, 3), np.uint8)
-        for k in range(erode_px, 0, -1):
-            fg_er = cv2.erode(fg.astype(np.uint8), kernel, iterations=k) > 0
-            if int(fg_er.sum()) >= int(0.55 * fg_sum) or (k == 1 and fg_er.any()):
-                fg = fg_er
-                er_applied = k
+        rgb_min = rgb.min(axis=2)
+        for _ in range(erode_px):
+            fg_in = cv2.erode(fg.astype(np.uint8), kernel, iterations=1) > 0
+            border = fg & (~fg_in)
+            if is_chroma:
+                fringe = border & (diff <= 90.0)
+            elif is_white_bg:
+                fringe = border & (rgb_min >= 180) & (sat <= 38)
+            else:
+                fringe = border & (diff <= 48.0)
+            if not fringe.any():
                 break
+            fg_next = fg & (~fringe)
+            if int(fg_next.sum()) < int(0.55 * fg_sum):
+                break
+            fg = fg_next
+            er_applied += 1
     if return_info:
         return rgb, fg, {
             "bg_mode": bg_mode,
@@ -166,7 +198,7 @@ def _extract_fg_mask(
     return rgb, fg
 
 
-def _should_flip_back(front_path: Path, back_path: Path, remove_holes: bool = True, erode_px: int = 2) -> bool:
+def _should_flip_back(front_path: Path, back_path: Path, remove_holes: bool = True, erode_px: int = 1) -> bool:
     """Detect whether back view is already aligned with front (flip_h=False) or mirrored 180° (flip_h=True)."""
     import cv2
     import numpy as np
@@ -195,7 +227,7 @@ def _prepare_ortho_bleed(
     out_path: Path,
     flip_h: bool = False,
     remove_holes: bool = True,
-    erode_px: int = 2,
+    erode_px: int = 1,
     fill_mode: str = "voronoi",
 ) -> None:
     import cv2
@@ -733,17 +765,22 @@ else:
         obj.location.z -= min(zs)
 bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
 
-# Clean duplicate verts & tiny floating dust islands before decimation
+# Clean duplicate verts & tiny floating dust islands before repair/decimation
 bm = bmesh.new()
 bm.from_mesh(obj.data)
-bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=1e-4)
+bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=1e-5)
 bm.verts.ensure_lookup_table()
 bm.edges.ensure_lookup_table()
-total_v = len(bm.verts)
-if total_v > 0:
+
+def _prune_small_islands(bmesh_obj, frac=0.005):
+    bmesh_obj.verts.ensure_lookup_table()
+    bmesh_obj.edges.ensure_lookup_table()
+    total_v = len(bmesh_obj.verts)
+    if total_v <= 0:
+        return 0
     visited = set()
     comps = []
-    for v in bm.verts:
+    for v in bmesh_obj.verts:
         if v.index in visited:
             continue
         comp = []
@@ -758,54 +795,140 @@ if total_v > 0:
                     visited.add(other.index)
                     q.append(other)
         comps.append(comp)
+    removed = 0
     if len(comps) > 1:
         comps.sort(key=len, reverse=True)
-        min_keep = max(4, int(total_v * 0.005))
+        min_keep = max(8, int(total_v * frac))
         to_del = []
         for comp in comps[1:]:
             if len(comp) < min_keep:
                 to_del.extend(comp)
         if to_del:
-            bmesh.ops.delete(bm, geom=to_del, context="VERTS")
-            print(f"[BAKE] Removed {len(to_del)} dust vertices across small floating islands.", flush=True)
+            removed = len(to_del)
+            bmesh.ops.delete(bmesh_obj, geom=to_del, context="VERTS")
+    return removed
+
+removed_dust = _prune_small_islands(bm, 0.005)
+if removed_dust:
+    print(f"[BAKE] Removed {removed_dust} dust vertices across small floating islands.", flush=True)
+
+raw_nm = sum(1 for e in bm.edges if not e.is_manifold)
+raw_tris_est = sum(max(1, len(f.verts) - 2) for f in bm.faces)
+raw_vol = abs(bm.calc_volume(signed=True))
 bm.to_mesh(obj.data)
 bm.free()
 obj.data.update()
 
+dx, dy, dz = obj.dimensions.x, obj.dimensions.y, obj.dimensions.z
+ref_span = max(1e-4, dx, dy, dz)
+bbox_vol = max(1e-6, dx * dy * dz)
+raw_fill = raw_vol / bbox_vol
+target_faces = int(cfg.get("target_faces", 0) or 0)
+req_repair = str(cfg.get("mesh_repair", "auto") or "auto").lower()
+if req_repair not in ("auto", "solid", "remesh", "direct"):
+    req_repair = "auto"
+
+if req_repair == "solid":
+    repair_used = "solid_full"
+elif req_repair == "remesh":
+    repair_used = "vox_only"
+elif req_repair == "direct":
+    repair_used = "direct"
+else:
+    if raw_fill < 0.08 or raw_nm > 100:
+        repair_used = "solid_full"
+    elif raw_fill < 0.16:
+        repair_used = "solid_thin"
+    else:
+        repair_used = "vox_only"
+
+print(
+    f"[BAKE] Raw mesh: tris~{raw_tris_est}, non_manifold={raw_nm}, fill={raw_fill:.3f}, "
+    f"repair={repair_used} (req={req_repair})",
+    flush=True,
+)
+
+# Apply watertight repair (eliminates Swiss-cheese hollow shells, pinholes & non-manifold tears)
+if repair_used in ("solid_full", "solid_thin", "vox_only") and (target_faces <= 0 or raw_tris_est > max(500, target_faces // 2) or raw_nm > 0):
+    try:
+        if repair_used == "solid_full":
+            sol = obj.modifiers.new("BakeSolidify", type="SOLIDIFY")
+            sol.thickness = 0.028 * ref_span
+            sol.offset = 0.0
+            sol.use_rim = True
+            bpy.ops.object.modifier_apply(modifier=sol.name)
+            vox_size = 0.007 * ref_span
+            sm_fac, sm_iters = 0.45, 2
+        elif repair_used == "solid_thin":
+            sol = obj.modifiers.new("BakeSolidify", type="SOLIDIFY")
+            sol.thickness = 0.020 * ref_span
+            sol.offset = 0.0
+            sol.use_rim = True
+            bpy.ops.object.modifier_apply(modifier=sol.name)
+            vox_size = 0.0062 * ref_span
+            sm_fac, sm_iters = 0.45, 2
+        else:
+            vox_size = (0.0045 if target_faces >= 12000 else 0.0055) * ref_span
+            sm_fac, sm_iters = 0.40, 1
+
+        rm = obj.modifiers.new("BakeVoxelRemesh", type="REMESH")
+        rm.mode = "VOXEL"
+        rm.voxel_size = max(1e-4, vox_size)
+        rm.use_smooth_shade = False
+        bpy.ops.object.modifier_apply(modifier=rm.name)
+
+        bm_r = bmesh.new()
+        bm_r.from_mesh(obj.data)
+        rm_dust = _prune_small_islands(bm_r, 0.01)
+        bm_r.to_mesh(obj.data)
+        bm_r.free()
+        obj.data.update()
+        if rm_dust:
+            print(f"[BAKE] Pruned {rm_dust} stray voxel vertices.", flush=True)
+
+        if sm_iters > 0:
+            sm = obj.modifiers.new("BakeSmooth", type="SMOOTH")
+            sm.factor = sm_fac
+            sm.iterations = sm_iters
+            bpy.ops.object.modifier_apply(modifier=sm.name)
+    except Exception as e:
+        print(f"[BAKE] Watertight repair skipped ({e}); falling back to direct collapse.", flush=True)
+        repair_used = "direct_fallback"
+
 bpy.ops.object.mode_set(mode="EDIT")
 bpy.ops.mesh.select_all(action="SELECT")
 bpy.ops.mesh.quads_convert_to_tris()
 bpy.ops.object.mode_set(mode="OBJECT")
 
-target_faces = int(cfg.get("target_faces", 0) or 0)
+# 2-stage triangulated COLLAPSE hits exact target_faces cleanly (no concave n-gon DISSOLVE tearing)
 if target_faces > 0 and len(obj.data.polygons) > target_faces:
-    if len(obj.data.polygons) > int(target_faces * 2.2):
-        try:
-            pl = obj.modifiers.new("BakePlanar", type="DECIMATE")
-            pl.decimate_type = "DISSOLVE"
-            pl.angle_limit = math.radians(2.5)
-            pl.delimit = set()
-            bpy.ops.object.modifier_apply(modifier=pl.name)
-            bpy.ops.object.mode_set(mode="EDIT")
-            bpy.ops.mesh.select_all(action="SELECT")
-            bpy.ops.mesh.quads_convert_to_tris()
-            bpy.ops.object.mode_set(mode="OBJECT")
-        except Exception as e:
-            print(f"[BAKE] Planar pre-pass skipped ({e}); continuing with collapse.", flush=True)
+    if len(obj.data.polygons) > target_faces * 3:
+        d1 = obj.modifiers.new("BakeDecimatePre", type="DECIMATE")
+        d1.decimate_type = "COLLAPSE"
+        d1.ratio = max(0.0005, float(target_faces * 2.5) / float(len(obj.data.polygons)))
+        d1.use_collapse_triangulate = True
+        bpy.ops.object.modifier_apply(modifier=d1.name)
     if len(obj.data.polygons) > target_faces:
-        ratio = max(0.0005, float(target_faces) / float(len(obj.data.polygons)))
-        dec = obj.modifiers.new("BakeDecimate", type="DECIMATE")
-        dec.decimate_type = "COLLAPSE"
-        dec.ratio = ratio
-        dec.use_collapse_triangulate = True
-        bpy.ops.object.modifier_apply(modifier=dec.name)
+        d2 = obj.modifiers.new("BakeDecimate", type="DECIMATE")
+        d2.decimate_type = "COLLAPSE"
+        d2.ratio = max(0.0005, float(target_faces) / float(len(obj.data.polygons)))
+        d2.use_collapse_triangulate = True
+        bpy.ops.object.modifier_apply(modifier=d2.name)
 
 bpy.ops.object.mode_set(mode="EDIT")
 bpy.ops.mesh.select_all(action="SELECT")
-bpy.ops.mesh.normals_make_consistent(inside=False)
 bpy.ops.mesh.quads_convert_to_tris()
+bpy.ops.mesh.normals_make_consistent(inside=False)
 bpy.ops.object.mode_set(mode="OBJECT")
 obj.data.validate(clean_customdata=False)
+
+bm_out = bmesh.new()
+bm_out.from_mesh(obj.data)
+out_nm = sum(1 for e in bm_out.edges if not e.is_manifold)
+out_bd = sum(1 for e in bm_out.edges if e.is_boundary)
+out_vol = abs(bm_out.calc_volume(signed=True))
+bm_out.free()
+print(f"[BAKE] Result topology: tris={len(obj.data.polygons)}, non_manifold={out_nm}, boundary={out_bd}, vol={out_vol:.4f}", flush=True)
 
 ps1_mode = bool(cfg.get("ps1", False))
 style_name = str(cfg.get("style") or ("ps1_retro" if ps1_mode else "pbr_clean"))
@@ -866,13 +989,9 @@ for poly in mesh.polygons:
                 v = r[2] + ((co.z - min_z) / span_z) * (r[3] - r[2])
                 uv_layer[li].uv = (u, v)
     elif use_quad_atlas:
-        if uv_mode == "box" and anz > anx and anz > any_:
-            for li in poly.loop_indices:
-                co = mesh.vertices[mesh.loops[li].vertex_index].co
-                u = 0.02 + ((co.x - min_x) / span_x) * 0.46
-                v = 0.52 + ((co.y - min_y) / span_y) * 0.46
-                uv_layer[li].uv = (u, v)
-        elif any_ >= anx:
+        # Without a dedicated TOP image, projecting top/bottom faces with (X,Y) onto FRONT paints
+        # roofs and shafts with walls/sky bleed. Use the strongest horizontal view axis with (X/Y, Z).
+        if any_ >= anx:
             is_back = poly.normal.y > 0.0
             for li in poly.loop_indices:
                 co = mesh.vertices[mesh.loops[li].vertex_index].co
@@ -1002,6 +1121,11 @@ print("BAKE_RESULT_JSON=" + json.dumps({
     "ps1": ps1_mode,
     "uv_mode": uv_mode,
     "pivot": pivot_mode,
+    "mesh_repair_used": repair_used,
+    "raw_fill": round(raw_fill, 4),
+    "raw_non_manifold": raw_nm,
+    "out_non_manifold": out_nm,
+    "out_boundary": out_bd,
 }), flush=True)
 """
 
@@ -1052,8 +1176,9 @@ def project_bake(
     style: Optional[str] = None,
     optimize: bool = False,
     remove_holes: bool = True,
-    erode_px: int = 2,
+    erode_px: int = 1,
     hole_fill: str = "voronoi",
+    mesh_repair: str = "auto",
     on_line: Optional[Callable[[str], None]] = None,
     on_proc: Optional[Callable[[Optional[subprocess.Popen[str]]], None]] = None,
 ) -> Dict[str, Any]:
@@ -1192,6 +1317,7 @@ def project_bake(
                 "front_axis": str(front_axis),
                 "ps1": ps1_compat,
                 "style": style_name,
+                "mesh_repair": str(mesh_repair or "auto").lower(),
             }),
             encoding="utf-8",
         )
@@ -1259,8 +1385,9 @@ def main() -> None:
     parser.add_argument("--out-metallic-atlas", default=None)
     parser.add_argument("--auto-pbr", action="store_true")
     parser.add_argument("--keep-holes", action="store_true")
-    parser.add_argument("--erode-px", type=int, default=2, choices=[0, 1, 2, 3])
+    parser.add_argument("--erode-px", type=int, default=1, choices=[0, 1, 2, 3])
     parser.add_argument("--hole-fill", choices=["voronoi", "inpaint"], default="voronoi")
+    parser.add_argument("--mesh-repair", choices=["auto", "solid", "remesh", "direct"], default="auto")
     parser.add_argument("--style", choices=["pbr_clean", "hd_sculpt", "stylized", "lowpoly_flat", "ps1_retro", "pixel_3d"], default=None)
     parser.add_argument("--scale-mode", choices=["height", "longest", "grid"], default="height")
     parser.add_argument("--snap-grid", type=float, default=2.0)
@@ -1307,6 +1434,7 @@ def main() -> None:
         remove_holes=not args.keep_holes,
         erode_px=args.erode_px,
         hole_fill=args.hole_fill,
+        mesh_repair=args.mesh_repair,
         on_line=lambda ln: sys.stdout.write(ln),
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))

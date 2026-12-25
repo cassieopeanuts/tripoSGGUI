@@ -297,6 +297,20 @@ input[type="range"] { width: 100%; accent-color: var(--amber); cursor: pointer; 
   letter-spacing: 0.7px;
   color: #cbd5e1;
   user-select: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  list-style: none;
+}
+.collapsible summary::-webkit-details-marker { display: none; }
+.collapsible summary::before {
+  content: "▸";
+  font-size: 10px;
+  color: var(--muted);
+  transition: transform 0.12s;
+}
+.collapsible[open] > summary::before {
+  content: "▾";
 }
 .collapsible-body { padding-top: 8px; }
 
@@ -528,6 +542,31 @@ input[type="range"] { width: 100%; accent-color: var(--amber); cursor: pointer; 
   border: 1px solid rgba(45, 212, 191, 0.4);
   color: #5eead4;
   text-transform: uppercase;
+}
+.sum-badge {
+  margin-left: auto;
+  margin-right: 6px;
+  font-size: 9.5px;
+  font-weight: 700;
+  font-family: var(--mono);
+  letter-spacing: 0.25px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #1a2130;
+  border: 1px solid var(--border);
+  color: var(--muted);
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+.sum-badge.is-on {
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.5);
+  color: var(--amber-hi);
+}
+.sum-badge.is-warn {
+  background: rgba(239, 68, 68, 0.18);
+  border-color: rgba(239, 68, 68, 0.6);
+  color: #fca5a5;
 }
 .offsets-foot {
   display: flex;

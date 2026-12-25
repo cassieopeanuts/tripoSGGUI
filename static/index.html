@@ -289,7 +289,16 @@
           </div>
         </div>
 
-        <div class="two-col" style="align-items:end;gap:8px;">
+        <div class="two-col">
+          <div>
+            <label class="field-label" for="mesh-repair">Mesh Repair</label>
+            <select id="mesh-repair" class="select-input">
+              <option value="auto" selected>Auto (Watertight)</option>
+              <option value="solid">Solidify (Walls / Roofs)</option>
+              <option value="remesh">Voxel Remesh (Clean)</option>
+              <option value="direct">Direct Collapse</option>
+            </select>
+          </div>
           <div>
             <label class="field-label" for="hole-fill">Hole / Edge Fill</label>
             <select id="hole-fill" class="select-input">
@@ -297,10 +306,11 @@
               <option value="inpaint">Inpaint (Telea)</option>
             </select>
           </div>
-          <div class="lp-row">
-            <label for="mask-erode-px">Edge Erosion <span id="mask-erode-val">2 px</span></label>
-            <input id="mask-erode-px" type="range" min="0" max="3" step="1" value="2" />
-          </div>
+        </div>
+
+        <div class="lp-row">
+          <label for="mask-erode-px">Edge Defringe <span id="mask-erode-val">1 px</span></label>
+          <input id="mask-erode-px" type="range" min="0" max="3" step="1" value="1" />
         </div>
 
         <label class="check-row">
@@ -339,7 +349,7 @@
       </details>
 
       <details class="panel collapsible" open>
-        <summary>Auto-Rig (Blender 5.2)</summary>
+        <summary><span>Auto-Rig (Blender 5.2)</span><span id="rig-status-badge" class="sum-badge">OFF</span></summary>
         <div class="collapsible-body">
           <label class="check-row chain-toggle">
             <input id="opt-chain-rig" type="checkbox" checked />
@@ -414,7 +424,7 @@
       </details>
 
       <details class="panel collapsible">
-        <summary>Auto-Animate (glTF Clips)</summary>
+        <summary><span>Auto-Animate (glTF Clips)</span><span id="anim-status-badge" class="sum-badge">OFF</span></summary>
         <div class="collapsible-body">
           <label class="check-row chain-toggle">
             <input id="opt-chain-anim" type="checkbox" checked />
@@ -792,8 +802,8 @@
             <span>Remove Interior Holes</span>
           </label>
           <div class="mm-erode">
-            <label for="mm-erode-px">Erosion <span id="mm-erode-val">2 px</span></label>
-            <input id="mm-erode-px" type="range" min="0" max="3" step="1" value="2" />
+            <label for="mm-erode-px">Defringe <span id="mm-erode-val">1 px</span></label>
+            <input id="mm-erode-px" type="range" min="0" max="3" step="1" value="1" />
           </div>
         </div>
         <img id="mask-modal-img" class="mask-img" alt="Mask preview" />

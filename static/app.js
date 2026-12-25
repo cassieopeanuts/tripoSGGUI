@@ -564,6 +564,34 @@ function applyVisualStylePreset(styleVal) {
   }
 }
 
+const CREATURE_RIG_PRESETS = new Set(['biped', 'creature_tail', 'humanoid_wings', 'quadruped', 'avian', 'arachnid', 'serpent']);
+
+function syncRigDefaultsForMode(uiMode) {
+  const rp = $('rig-preset');
+  const rigChk = $('opt-chain-rig');
+  const animChk = $('opt-chain-anim');
+  if (uiMode === 'creature') {
+    if (rp && (rp.value.startsWith('prop') || rp.value.startsWith('hand_') || rp.value === 'head_bust')) rp.value = 'biped';
+    if (rigChk) rigChk.checked = true;
+    if (animChk) animChk.checked = true;
+  } else if (uiMode === 'prop' || uiMode === 'modular') {
+    if (rp) rp.value = 'prop';
+    if (rigChk) rigChk.checked = false;
+    if (animChk) animChk.checked = false;
+  } else if (uiMode === 'hand') {
+    if (rp) rp.value = 'hand_right';
+    if (rigChk) rigChk.checked = true;
+    if (animChk) animChk.checked = true;
+  } else if (uiMode === 'head') {
+    if (rp) rp.value = 'head_bust';
+    if (rigChk) rigChk.checked = true;
+    if (animChk) animChk.checked = true;
+  } else {
+    if (rigChk) rigChk.checked = false;
+    if (animChk) animChk.checked = false;
+  }
+}
+
 function applyPreset(name, overwriteControls = true) {
   const known = ['creature', 'prop', 'hand', 'head', 'modular', 'raw'];
   const isStage = name === 'stage';
@@ -581,9 +609,6 @@ function applyPreset(name, overwriteControls = true) {
       $('uv-mode').value = 'front_back';
       $('pivot-mode').value = 'bottom';
       if ($('visual-style')) $('visual-style').value = name === 'ps1' ? 'ps1_retro' : ($('visual-style').value || 'pbr_clean');
-      if ($('rig-preset').value === 'prop' || $('rig-preset').value.startsWith('hand_') || $('rig-preset').value === 'head_bust') $('rig-preset').value = 'biped';
-      if ($('opt-chain-rig')) $('opt-chain-rig').checked = true;
-      if ($('opt-chain-anim')) $('opt-chain-anim').checked = true;
     } else if (uiMode === 'prop') {
       setTargetFaces(6000);
       $('tex-size').value = '512';
@@ -591,9 +616,6 @@ function applyPreset(name, overwriteControls = true) {
       if ($('scale-mode')) $('scale-mode').value = 'height';
       $('uv-mode').value = 'box';
       $('pivot-mode').value = 'bottom';
-      $('rig-preset').value = 'prop';
-      if ($('opt-chain-rig')) $('opt-chain-rig').checked = false;
-      if ($('opt-chain-anim')) $('opt-chain-anim').checked = false;
     } else if (uiMode === 'hand') {
       setTargetFaces(8000);
       $('tex-size').value = '512';
@@ -602,9 +624,6 @@ function applyPreset(name, overwriteControls = true) {
       $('uv-mode').value = 'front_back';
       $('pivot-mode').value = 'wrist';
       if ($('opt-auto-pbr')) $('opt-auto-pbr').checked = true;
-      $('rig-preset').value = 'hand_right';
-      if ($('opt-chain-rig')) $('opt-chain-rig').checked = true;
-      if ($('opt-chain-anim')) $('opt-chain-anim').checked = true;
     } else if (uiMode === 'head') {
       setTargetFaces(8000);
       $('tex-size').value = '512';
@@ -612,9 +631,6 @@ function applyPreset(name, overwriteControls = true) {
       if ($('scale-mode')) $('scale-mode').value = 'height';
       $('uv-mode').value = 'front_back';
       $('pivot-mode').value = 'bottom';
-      $('rig-preset').value = 'head_bust';
-      if ($('opt-chain-rig')) $('opt-chain-rig').checked = true;
-      if ($('opt-chain-anim')) $('opt-chain-anim').checked = true;
     } else if (uiMode === 'modular') {
       setTargetFaces(6000);
       $('tex-size').value = '512';
@@ -623,13 +639,8 @@ function applyPreset(name, overwriteControls = true) {
       if ($('snap-grid')) $('snap-grid').value = '2.0';
       $('uv-mode').value = 'box';
       $('pivot-mode').value = 'bottom';
-      $('rig-preset').value = 'prop';
-      if ($('opt-chain-rig')) $('opt-chain-rig').checked = false;
-      if ($('opt-chain-anim')) $('opt-chain-anim').checked = false;
-    } else {
-      if ($('opt-chain-rig')) $('opt-chain-rig').checked = false;
-      if ($('opt-chain-anim')) $('opt-chain-anim').checked = false;
     }
+    syncRigDefaultsForMode(uiMode);
     syncClipsForPreset($('rig-preset').value, true);
   }
   updateScaleModeUI();
@@ -654,9 +665,37 @@ function updatePipelineCta() {
   const willRig = !!(rigChk && rigChk.checked && canRig);
   if (animChk) animChk.disabled = !willRig;
   const willAnim = !!(animChk && animChk.checked && willRig);
+  const propCreatureMismatch = willRig && (state.preset === 'prop' || state.preset === 'modular') && CREATURE_RIG_PRESETS.has(rigPreset);
+
+  const rigBadge = $('rig-status-badge');
+  if (rigBadge) {
+    if (!willRig) {
+      rigBadge.textContent = 'OFF';
+      rigBadge.className = 'sum-badge';
+    } else if (propCreatureMismatch) {
+      rigBadge.textContent = `! ${rigPreset} on ${state.preset}`;
+      rigBadge.className = 'sum-badge is-warn';
+    } else {
+      rigBadge.textContent = rigPreset;
+      rigBadge.className = 'sum-badge is-on';
+    }
+  }
+  const animBadge = $('anim-status-badge');
+  if (animBadge) {
+    if (!willAnim) {
+      animBadge.textContent = 'OFF';
+      animBadge.className = 'sum-badge';
+    } else {
+      const clipCnt = document.querySelectorAll('#anim-clips-grid input[type="checkbox"]:checked:not(:disabled)').length;
+      animBadge.textContent = `${clipCnt} clip${clipCnt === 1 ? '' : 's'}`;
+      animBadge.className = propCreatureMismatch ? 'sum-badge is-warn' : 'sum-badge is-on';
+    }
+  }
+
   const btn = $('btn-generate');
   if (btn) {
-    if (willAnim) btn.textContent = 'Generate → Rig → Animate';
+    if (propCreatureMismatch) btn.textContent = willAnim ? `Generate → Rig (${rigPreset}) → Anim` : `Generate → Rig (${rigPreset})`;
+    else if (willAnim) btn.textContent = 'Generate → Rig → Animate';
     else if (willRig) btn.textContent = 'Generate → Auto-Rig';
     else btn.textContent = 'Generate 3D Model';
   }
@@ -683,8 +722,9 @@ function getFormParams() {
     normal_strength: parseFloat($('normal-strength')?.value ?? '1'),
     auto_pbr: !!$('opt-auto-pbr')?.checked,
     remove_holes: $('opt-remove-holes') ? !!$('opt-remove-holes').checked : true,
-    erode_px: parseInt($('mask-erode-px')?.value ?? '2', 10),
+    erode_px: parseInt($('mask-erode-px')?.value ?? '1', 10),
     hole_fill: $('hole-fill')?.value || 'voronoi',
+    mesh_repair: $('mesh-repair')?.value || 'auto',
     front_axis: $('front-axis').value,
     bg_remove: $('bg-remove').value,
     optimize: $('opt-optimize').checked,
@@ -705,10 +745,11 @@ function populateFormFromModel(m) {
   if ($('visual-style')) $('visual-style').value = p.visual_style || (p.ps1 ? 'ps1_retro' : 'pbr_clean');
   if ($('opt-auto-pbr')) $('opt-auto-pbr').checked = !!p.auto_pbr;
   if ($('opt-remove-holes')) $('opt-remove-holes').checked = p.remove_holes !== false;
-  const erPx = p.erode_px !== undefined ? Math.max(0, Math.min(3, parseInt(p.erode_px, 10) || 0)) : 2;
+  const erPx = p.erode_px !== undefined ? Math.max(0, Math.min(3, parseInt(p.erode_px, 10) || 0)) : 1;
   if ($('mask-erode-px')) $('mask-erode-px').value = String(erPx);
   if ($('mask-erode-val')) $('mask-erode-val').textContent = `${erPx} px`;
   if ($('hole-fill')) $('hole-fill').value = p.hole_fill === 'inpaint' ? 'inpaint' : 'voronoi';
+  if ($('mesh-repair')) $('mesh-repair').value = ['auto', 'solid', 'remesh', 'direct'].includes(p.mesh_repair) ? p.mesh_repair : 'auto';
   if (p.uv_mode) $('uv-mode').value = p.uv_mode;
   else $('uv-mode').value = m.mode === 'prop' ? 'box' : 'front_back';
   if (p.pivot) $('pivot-mode').value = p.pivot;
@@ -720,7 +761,15 @@ function populateFormFromModel(m) {
   if (p.front_axis) $('front-axis').value = p.front_axis;
   if (p.bg_remove) $('bg-remove').value = p.bg_remove;
   if (p.optimize !== undefined) $('opt-optimize').checked = !!p.optimize;
-  if (m.rig?.preset) $('rig-preset').value = m.rig.preset;
+  const inferredMode = m.mode || (p.ps1 ? 'ps1' : 'creature');
+  const uiModeForRig = inferredMode === 'ps1' ? 'creature' : inferredMode;
+  if (m.rig?.preset) {
+    $('rig-preset').value = m.rig.preset;
+    if ($('opt-chain-rig')) $('opt-chain-rig').checked = !!(m.rig.rigged && m.rig.preset !== 'prop');
+    if ($('opt-chain-anim')) $('opt-chain-anim').checked = !!(m.has_animated || m.animations?.animated);
+  } else {
+    syncRigDefaultsForMode(uiModeForRig);
+  }
   if (m.rig?.rig_mode) $('rig-mode').value = m.rig.rig_mode;
   if (m.rig?.offsets) {
     const ho = Number(m.rig.offsets.hip_offset ?? 0);
@@ -743,7 +792,7 @@ function populateFormFromModel(m) {
     ? JSON.parse(JSON.stringify(m.rig.joint_overrides))
     : {};
   syncClipsForPreset($('rig-preset').value, false);
-  applyPreset(m.mode || (p.ps1 ? 'ps1' : 'creature'), false);
+  applyPreset(inferredMode, false);
 }
 
 function activeModelStats(m) {
@@ -843,8 +892,11 @@ function startNewModel(focusName = true) {
   $('vp-empty')?.classList.remove('hidden');
   const vpTitle = document.querySelector('#vp-empty .vp-empty-title');
   if (vpTitle) vpTitle.textContent = 'Drop a Front image anywhere to generate your 3D model';
+  const nextPreset = (state.preset && state.preset !== 'stage') ? state.preset : 'creature';
   updateTopbarForModel(null);
-  applyPreset(state.preset && state.preset !== 'stage' ? state.preset : 'creature', false);
+  syncRigDefaultsForMode(nextPreset);
+  syncClipsForPreset($('rig-preset').value, true);
+  applyPreset(nextPreset, false);
   renderLibrary();
   if (focusName) $('model-name')?.focus();
 }
@@ -1418,6 +1470,7 @@ $('rig-preset')?.addEventListener('change', () => {
 $('rig-mode')?.addEventListener('change', updatePipelineCta);
 $('opt-chain-rig')?.addEventListener('change', updatePipelineCta);
 $('opt-chain-anim')?.addEventListener('change', updatePipelineCta);
+$('anim-clips-grid')?.addEventListener('change', updatePipelineCta);
 $('rig-offsets-details')?.addEventListener('toggle', (e) => {
   if (e.target.open && state.meshVerts?.length) setRigGuideVisible(true);
 });

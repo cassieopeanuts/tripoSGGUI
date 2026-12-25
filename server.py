@@ -739,8 +739,9 @@ def _run_generate_job(model_id: str, folder: Path, cfg: Dict[str, Any]) -> None:
                 style=str(cfg.get("visual_style", "ps1_retro" if cfg.get("ps1") else "pbr_clean")),
                 optimize=bool(cfg.get("optimize", False)),
                 remove_holes=bool(cfg.get("remove_holes", True)),
-                erode_px=int(cfg.get("erode_px", 2)),
+                erode_px=int(cfg.get("erode_px", 1)),
                 hole_fill=str(cfg.get("hole_fill", "voronoi")),
+                mesh_repair=str(cfg.get("mesh_repair", "auto")),
                 on_line=_append_log,
                 on_proc=_set_active_proc,
             )
@@ -909,8 +910,9 @@ def _run_rebake_job(model_id: str, folder: Path, cfg: Dict[str, Any]) -> None:
             style=str(cfg.get("visual_style", "ps1_retro" if cfg.get("ps1") else "pbr_clean")),
             optimize=bool(cfg.get("optimize", False)),
             remove_holes=bool(cfg.get("remove_holes", True)),
-            erode_px=int(cfg.get("erode_px", 2)),
+            erode_px=int(cfg.get("erode_px", 1)),
             hole_fill=str(cfg.get("hole_fill", "voronoi")),
+            mesh_repair=str(cfg.get("mesh_repair", "auto")),
             on_line=_append_log,
             on_proc=_set_active_proc,
         )
@@ -1225,7 +1227,7 @@ class StudioHandler(BaseHTTPRequestHandler):
             from PIL import Image as _Image
 
             remove_holes = bool(body.get("remove_holes", True))
-            erode_px = max(0, min(3, int(body.get("erode_px", 2))))
+            erode_px = max(0, min(3, int(body.get("erode_px", 1))))
             img_data = body.get("image_data_url")
             model_id = str(body.get("model_id") or "")
             slot = str(body.get("slot") or "front")
@@ -1373,8 +1375,9 @@ class StudioHandler(BaseHTTPRequestHandler):
                 "normal_strength": normal_strength,
                 "auto_pbr": auto_pbr,
                 "remove_holes": bool(body.get("remove_holes", True)),
-                "erode_px": max(0, min(3, int(body.get("erode_px", 2)))),
+                "erode_px": max(0, min(3, int(body.get("erode_px", 1)))),
                 "hole_fill": "inpaint" if str(body.get("hole_fill", "voronoi")).lower() == "inpaint" else "voronoi",
+                "mesh_repair": str(body.get("mesh_repair", "auto")).lower() if str(body.get("mesh_repair", "auto")).lower() in ("auto", "solid", "remesh", "direct") else "auto",
                 "bg_remove": str(body.get("bg_remove", "auto")) if str(body.get("bg_remove", "auto")) in ("auto", "rembg", "none") else "auto",
                 "front_axis": front_axis,
                 "optimize": bool(body.get("optimize", False)),
@@ -1518,8 +1521,9 @@ class StudioHandler(BaseHTTPRequestHandler):
                 "normal_strength": normal_strength,
                 "auto_pbr": auto_pbr,
                 "remove_holes": bool(body.get("remove_holes", True)),
-                "erode_px": max(0, min(3, int(body.get("erode_px", 2)))),
+                "erode_px": max(0, min(3, int(body.get("erode_px", 1)))),
                 "hole_fill": "inpaint" if str(body.get("hole_fill", "voronoi")).lower() == "inpaint" else "voronoi",
+                "mesh_repair": str(body.get("mesh_repair", "auto")).lower() if str(body.get("mesh_repair", "auto")).lower() in ("auto", "solid", "remesh", "direct") else "auto",
                 "bg_remove": str(body.get("bg_remove", "auto")),
                 "front_axis": front_axis,
                 "optimize": bool(body.get("optimize", False)),
@@ -1791,8 +1795,9 @@ class StudioHandler(BaseHTTPRequestHandler):
                         "normal_strength": 1.0,
                         "auto_pbr": bool(settings.get("auto_pbr", False)),
                         "remove_holes": bool(settings.get("remove_holes", True)),
-                        "erode_px": max(0, min(3, int(settings.get("erode_px", 2)))),
+                        "erode_px": max(0, min(3, int(settings.get("erode_px", 1)))),
                         "hole_fill": "inpaint" if str(settings.get("hole_fill", "voronoi")).lower() == "inpaint" else "voronoi",
+                        "mesh_repair": str(settings.get("mesh_repair", "auto")).lower() if str(settings.get("mesh_repair", "auto")).lower() in ("auto", "solid", "remesh", "direct") else "auto",
                         "bg_remove": str(settings.get("bg_remove", "auto")),
                         "front_axis": str(settings.get("front_axis", "-y")),
                         "optimize": bool(settings.get("optimize", False)),
