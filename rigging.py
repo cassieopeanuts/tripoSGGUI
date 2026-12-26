@@ -67,7 +67,11 @@ def locate_blender(custom_path: Optional[str] = None) -> Optional[str]:
     if custom_path and os.path.isfile(custom_path):
         return custom_path
     if sys.platform == "darwin":
-        mac_cands = sorted(glob.glob("/Applications/Blender*.app/Contents/MacOS/Blender"), reverse=True)
+        mac_cands = sorted(
+            glob.glob("/Applications/Blender*.app/Contents/MacOS/Blender")
+            + glob.glob(os.path.expanduser("~/Applications/Blender*.app/Contents/MacOS/Blender")),
+            reverse=True,
+        )
         if mac_cands:
             return mac_cands[0]
     cands = sorted(

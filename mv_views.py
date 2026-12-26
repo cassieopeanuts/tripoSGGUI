@@ -32,6 +32,8 @@ from typing import Any, Dict, Optional, Tuple
 BASE_DIR = Path(__file__).resolve().parent
 os.environ.setdefault("HF_HOME", str(BASE_DIR / ".hf_cache"))
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+# Enable CPU fallback for any PyTorch op not yet implemented on Apple Silicon Metal (MPS).
+os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 if os.environ.get("SSL_CERT_FILE") and not os.environ.get("REQUESTS_CA_BUNDLE"):
     os.environ["REQUESTS_CA_BUNDLE"] = os.environ["SSL_CERT_FILE"]
 
@@ -82,6 +84,11 @@ def _vram_gb(device: str) -> float:
             return torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
         if device == "xpu" and hasattr(torch, "xpu") and torch.xpu.is_available():
             return torch.xpu.get_device_properties(0).total_memory / (1024 ** 3)
+        if device == "mps":
+            try:
+                return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / (1024 ** 3)
+            except Exception:
+                return 0.0
     except Exception:
         pass
     return 0.0
@@ -269,7 +276,12 @@ def _run_mvadapter_cross_gpu(
     elif env_res.isdigit():
         size = int(env_res)
     else:
-        size = 512 if (device == "cuda" and 0.0 < vram_gb < 10.0) else 768
+        if device == "mps" and 0.0 < vram_gb <= 16.0:
+            size = 512
+        elif device == "cuda" and 0.0 < vram_gb < 10.0:
+            size = 512
+        else:
+            size = 768
 
     if str(mva_dir) not in sys.path:
         sys.path.insert(0, str(mva_dir))

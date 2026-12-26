@@ -13,7 +13,26 @@ if [[ "$BACKEND" == "auto" ]]; then
   HAS_ROCM=0
   NV_VRAM_MB=0
   if [[ "$(uname -s)" == "Darwin" ]]; then
-    BACKEND="mps"
+    ARCH="$(uname -m)"
+    CHIP="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo 'Mac')"
+    RAM_BYTES="$(sysctl -n hw.memsize 2>/dev/null || echo 0)"
+    RAM_GB=$(( RAM_BYTES / 1073741824 ))
+    echo "Detected macOS ($ARCH): $CHIP (${RAM_GB} GB unified RAM)"
+    if [[ "$ARCH" == "arm64" ]]; then
+      BACKEND="mps"
+      if [[ "$RAM_GB" -gt 0 && "$RAM_GB" -lt 16 ]]; then
+        echo "[TIP] <16 GB unified memory detected; TripoSG 1.5B may swap heavily."
+        echo "      Closing heavy apps and using octree=8 is recommended."
+      fi
+    elif [[ "$(sysctl -n sysctl.proc_translated 2>/dev/null || echo 0)" == "1" ]]; then
+      echo "[WARNING] You are running an x86_64 Rosetta terminal on Apple Silicon!"
+      echo "          Metal (MPS) requires native arm64 Python. Re-run with:"
+      echo "            arch -arm64 ./install.sh mps"
+      BACKEND="mps"
+    else
+      echo "[TIP] Intel Mac detected (no Apple Silicon MPS); defaulting to CPU."
+      BACKEND="cpu"
+    fi
   else
     if command -v nvidia-smi >/dev/null 2>&1; then
       HAS_NV=1
@@ -73,7 +92,7 @@ VPY=".venv/bin/python"
 "$VPY" -m pip install --upgrade pip
 
 echo "[2/4] Installing PyTorch for $BACKEND ..."
-CUR_BACKEND="$("$VPY" -c "import importlib.util; s=importlib.util.find_spec('torch'); t=__import__('torch') if s else None; print('none' if not t else ('xpu' if '+xpu' in t.__version__ else ('rocm' if getattr(t.version,'hip',None) else ('cuda' if t.version.cuda else 'cpu'))))" 2>/dev/null || echo none)"
+CUR_BACKEND="$("$VPY" -c "import importlib.util; s=importlib.util.find_spec('torch'); t=__import__('torch') if s else None; print('none' if not t else ('xpu' if '+xpu' in t.__version__ else ('rocm' if getattr(t.version,'hip',None) else ('cuda' if t.version.cuda else ('mps' if (hasattr(t,'backends') and hasattr(t.backends,'mps') and t.backends.mps.is_available()) else 'cpu')))))" 2>/dev/null || echo none)"
 if [[ "$CUR_BACKEND" != "none" && "$CUR_BACKEND" != "$BACKEND" ]]; then
   echo "      Switching PyTorch backend from $CUR_BACKEND to $BACKEND ..."
   "$VPY" -m pip uninstall -y torch torchvision
@@ -97,5 +116,9 @@ echo "      (Export TRIPOSG_WEIGHTS_DIR=/path/to/ssd to store weights elsewhere.
 echo ""
 echo "================================================================"
 echo "  Done! Run ./start.sh to launch TripoSG Studio."
-echo "  Note: Install Blender 4.2+ / 5.x for baking, rigging & animation."
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  echo "  Blender: install via 'brew install --cask blender' or blender.org (4.2+/5.x)."
+else
+  echo "  Note: Install Blender 4.2+ / 5.x for baking, rigging & animation."
+fi
 echo "================================================================"

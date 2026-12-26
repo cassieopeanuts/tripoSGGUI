@@ -1070,8 +1070,10 @@ async function refreshDoctor() {
       pill.className = 'pill pill-ok';
       updateGpuPillWarm();
     } else if (d.ready && d.mps_available && dev === 'mps') {
-      state.gpuBaseLabel = 'Apple Silicon • MPS';
-      if (sub) sub.textContent = 'MIT • Offline • Apple Silicon (MPS)';
+      const chip = (d.mps_device || 'Apple Silicon').replace(/\s+/g, ' ').trim();
+      const gb = d.mps_memory_mb ? ` • ${(d.mps_memory_mb / 1024).toFixed(0)} GB` : '';
+      state.gpuBaseLabel = `${chip}${gb} MPS`;
+      if (sub) sub.textContent = `MIT • Offline • ${chip} (MPS)`;
       pill.className = 'pill pill-ok';
       updateGpuPillWarm();
     } else if (d.ready && dev === 'cpu') {

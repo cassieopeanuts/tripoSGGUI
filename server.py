@@ -123,6 +123,7 @@ def _worker_env() -> Dict[str, str]:
     env.setdefault("HF_HOME", str(HERE / ".hf_cache"))
     env.setdefault("U2NET_HOME", str(HERE / ".u2net_cache"))
     env.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+    env.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
     env["PYTHONUNBUFFERED"] = "1"
     tmp_dir = HERE / ".tmp"
     tmp_dir.mkdir(parents=True, exist_ok=True)

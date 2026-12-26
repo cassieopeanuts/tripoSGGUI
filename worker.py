@@ -37,6 +37,8 @@ WEIGHTS_DIR = Path(os.environ.get("TRIPOSG_WEIGHTS_DIR") or (BASE_DIR / "weights
 os.environ.setdefault("HF_HOME", str(BASE_DIR / ".hf_cache"))
 os.environ.setdefault("U2NET_HOME", str(BASE_DIR / ".u2net_cache"))
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+# Enable CPU fallback for any PyTorch op not yet implemented on Apple Silicon Metal (MPS).
+os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 if os.environ.get("SSL_CERT_FILE") and not os.environ.get("REQUESTS_CA_BUNDLE"):
     os.environ["REQUESTS_CA_BUNDLE"] = os.environ["SSL_CERT_FILE"]
 
@@ -108,6 +110,32 @@ def _empty_cache(device: str) -> None:
         pass
 
 
+def _apple_silicon_info() -> Tuple[Optional[str], float]:
+    """Return (chip_brand, unified_ram_mb) on macOS Apple Silicon, else (None, 0.0)."""
+    if sys.platform != "darwin":
+        return None, 0.0
+    chip: Optional[str] = None
+    ram_mb = 0.0
+    try:
+        import subprocess
+        out = subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True, timeout=2).strip()
+        if out:
+            chip = out
+    except Exception:
+        pass
+    try:
+        import subprocess
+        raw = subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True, timeout=2).strip()
+        if raw.isdigit():
+            ram_mb = round(int(raw) / (1024 * 1024), 1)
+    except Exception:
+        try:
+            ram_mb = round(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / (1024 * 1024), 1)
+        except Exception:
+            pass
+    return chip, ram_mb
+
+
 def _peak_vram_mb(device: str) -> float:
     import torch
 
@@ -116,6 +144,11 @@ def _peak_vram_mb(device: str) -> float:
             return round(torch.cuda.max_memory_allocated() / (1024 * 1024), 1)
         if device == "xpu" and hasattr(torch, "xpu") and torch.xpu.is_available():
             return round(torch.xpu.max_memory_allocated() / (1024 * 1024), 1)
+        if device == "mps" and _mps_available():
+            if hasattr(torch.mps, "driver_allocated_memory"):
+                return round(torch.mps.driver_allocated_memory() / (1024 * 1024), 1)
+            if hasattr(torch.mps, "current_allocated_memory"):
+                return round(torch.mps.current_allocated_memory() / (1024 * 1024), 1)
     except Exception:
         pass
     return 0.0
@@ -160,6 +193,7 @@ def cmd_doctor(req_device: str = "auto") -> int:
             pass
 
     mps_avail = _mps_available()
+    mps_chip, mps_mem_mb = _apple_silicon_info() if mps_avail else (None, 0.0)
     active_dev = _pick_device(req_device)
     weights_ok, weights_detail = _check_weights()
     repo_ok = (BASE_DIR / "triposg" / "pipelines" / "pipeline_triposg.py").is_file()
@@ -183,6 +217,8 @@ def cmd_doctor(req_device: str = "auto") -> int:
         "xpu_device": xpu_name,
         "xpu_memory_mb": xpu_mem_mb,
         "mps_available": mps_avail,
+        "mps_device": mps_chip,
+        "mps_memory_mb": mps_mem_mb,
         "diffusers": _ver("diffusers"),
         "transformers": _ver("transformers"),
         "rembg_ready": _ver("rembg") is not None,

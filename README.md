@@ -1,12 +1,16 @@
-# TripoSG Studio (`tripoSGGUI`) — v1.2.2
+# TripoSG Studio (`tripoSGGUI`) — v1.2.3
 
 A **100% offline, MIT-licensed, cross-GPU / cross-OS** local web GUI for turning **concept images (Front + optional Back / Left / Right / Top + dual Normal maps)** into watertight, textured, rigged, animated, and stage-assembled **game-ready `.glb` assets** using **[TripoSG](https://github.com/VAST-AI-Research/TripoSG)** + **Blender 4.2+/5.x** + **Three.js**.
 
 No subscriptions, no cloud credits, no CDN requests, no non-commercial weights.
 
-![TripoSG Studio v1.2.2](docs/screenshot_studio.png)
+![TripoSG Studio v1.2.3](docs/screenshot_studio.png)
 
 ---
+
+## What's New in v1.2.3
+
+- **Hardened Apple Silicon (M1–M4 / macOS `arm64` / PyTorch MPS) Support** — automatic `PYTORCH_ENABLE_MPS_FALLBACK=1` across `worker.py`, `mv_views.py`, `server.py`, and `start.sh`; chip brand & unified RAM reporting (`Apple M3 Max • 36 GB MPS`); `torch.mps` peak memory tracking; Rosetta `x86_64` warning & `CUR_BACKEND` MPS reinstall fix in `install.sh`; auto `512×512` resolution on `≤16 GB` Macs for optional `MV-Adapter`; `~/Applications/Blender*.app` discovery; and **5 new unit tests** (**31 total**).
 
 ## What's New in v1.2.2
 
@@ -16,7 +20,7 @@ No subscriptions, no cloud credits, no CDN requests, no non-commercial weights.
 - **Smart Color-Aware `Edge Defringe`** — replaces blind `2 px` silhouette erosion with color-aware boundary defringing (default **`1 px`**) that keeps thin dark ink outlines, brackets, arrows, and chains intact while removing halo fringes and tiny enclosed pure-white gaps.
 - **`Prop` Rig Safety & Live Status Badges** — opening unrigged props or clicking **`+ New`** now cleanly resets `Auto-Rig` / `Auto-Animate` to `OFF` (`Static / None`); live summary badges warn immediately (`! biped on prop`) on mismatches.
 - **Fresh Install & Dual-GPU Fix** — added missing `omegaconf` & `tqdm` to `requirements.txt`; `install.bat` and `install.sh` now list all detected GPUs, prompt for backend (`CUDA` / `XPU` / `ROCm` / `CPU`), recommend **Intel Arc XPU** when paired with a `< 8 GB` NVIDIA GPU, and cleanly swap `torch` wheels when changing backends.
-- **Expanded `tests/` Suite** — **26** stdlib `unittest` checks (masking, dark-outline defringe regression, watertight `Mesh Repair` & `Seamless Blend` contracts, `mv_views` strip slicing, gray-canvas prep & cross-GPU stub checks, rig/anim & GLB axes) + Playwright E2E `smoke_ui.mjs`.
+- **Expanded `tests/` Suite** — **31** stdlib `unittest` checks (masking, dark-outline defringe regression, watertight `Mesh Repair` & `Seamless Blend` contracts, `mv_views` strip slicing, gray-canvas prep & cross-GPU stub checks, Apple Silicon / MPS support checks, rig/anim & GLB axes) + Playwright E2E `smoke_ui.mjs`.
 
 ## What's New in v1.2.1
 
@@ -111,7 +115,7 @@ Exports multi-clip **`animated.glb`** (Blender slotted Actions + NLA tracks):
 |---|---|---|
 | Windows / Linux | **NVIDIA CUDA** (`cu124`, 8 GB+ VRAM) | Supported |
 | Windows / Linux | **Intel Arc XPU** (e.g. B580 12 GB) | **Verified primary dev setup** |
-| macOS (Apple Silicon) | **MPS** (Metal) | Supported |
+| macOS (Apple Silicon M1–M4) | **MPS** (Metal + `PYTORCH_ENABLE_MPS_FALLBACK=1`) | Supported *(arm64 native, Rosetta detection, unified RAM reporting)* |
 | Linux | **AMD ROCm** (`rocm6.2`) | Supported |
 | Any OS | **CPU fallback** (`fp32`) | Supported (slow) |
 
@@ -141,7 +145,7 @@ chmod +x install.sh start.sh
 ./install.sh
 ./start.sh
 ```
-*(Or force a backend: `./install.sh mps`, `./install.sh cuda`, `./install.sh rocm`, `./install.sh xpu`, or `./install.sh cpu`.)*
+*(Or force a backend: `./install.sh mps`, `./install.sh cuda`, `./install.sh rocm`, `./install.sh xpu`, or `./install.sh cpu`. On Apple Silicon Macs, run inside a native `arm64` terminal — e.g. `arch -arm64 ./install.sh mps` — and install Blender via `brew install --cask blender`.)*
 
 Open **`http://127.0.0.1:8765`** in your browser.
 
