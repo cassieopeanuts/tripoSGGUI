@@ -82,6 +82,7 @@ if str(HERE) not in sys.path:
 from rigging import VALID_PRESETS as RIG_PRESETS, VALID_RIG_MODES as RIG_MODES, rig_mesh
 from animator import DEFAULT_CLIPS as ANIM_DEFAULT_CLIPS, VALID_CLIPS as ANIM_VALID_CLIPS, animate_mesh
 from baker import _extract_fg_mask, optimize_glb, project_bake
+from mv_views import generate_side_views, get_mv_status
 from exporter import export_game_pack, export_stage_scene, mirror_model_folder
 
 BATCH_LOCK = threading.Lock()
@@ -732,7 +733,7 @@ def _run_generate_job(model_id: str, folder: Path, cfg: Dict[str, Any]) -> None:
                 scale_mode=str(cfg.get("scale_mode", "height")),
                 snap_grid=float(cfg.get("snap_grid", 2.0)),
                 tex_size=int(cfg.get("tex_size", 512)),
-                uv_mode=str(cfg.get("uv_mode", "front_back")),
+                uv_mode=str(cfg.get("uv_mode", "blend")),
                 pivot=str(cfg.get("pivot", "bottom")),
                 front_axis=str(cfg.get("front_axis", "-y")),
                 ps1=bool(cfg.get("ps1", False)),
@@ -903,7 +904,7 @@ def _run_rebake_job(model_id: str, folder: Path, cfg: Dict[str, Any]) -> None:
             scale_mode=str(cfg.get("scale_mode", "height")),
             snap_grid=float(cfg.get("snap_grid", 2.0)),
             tex_size=int(cfg.get("tex_size", 512)),
-            uv_mode=str(cfg.get("uv_mode", "front_back")),
+            uv_mode=str(cfg.get("uv_mode", "blend")),
             pivot=str(cfg.get("pivot", "bottom")),
             front_axis=str(cfg.get("front_axis", "-y")),
             ps1=bool(cfg.get("ps1", False)),
@@ -1169,6 +1170,10 @@ class StudioHandler(BaseHTTPRequestHandler):
             self._send_json(doc)
             return
 
+        if path == "/api/mv-status":
+            self._send_json(get_mv_status())
+            return
+
         if path == "/api/batch":
             with BATCH_LOCK:
                 self._send_json(dict(BATCH_STATE))
@@ -1219,6 +1224,75 @@ class StudioHandler(BaseHTTPRequestHandler):
             body = self._read_json_body()
         except Exception as e:
             self._send_json({"error": f"Invalid JSON body: {e}"}, 400)
+            return
+
+        if path == "/api/mv-views":
+            import tempfile as _tf
+
+            st = get_mv_status()
+            if not st["ready"]:
+                self._send_json({"ok": False, "error": st["message"], "status": st}, 400)
+                return
+            img_data = body.get("image_data_url")
+            model_id = body.get("model_id")
+            prompt = str(body.get("prompt") or "").strip()
+            seed = int(body.get("seed", 42))
+            overwrite = bool(body.get("overwrite", False))
+            with _tf.TemporaryDirectory(prefix="triposg_mvreq_") as td:
+                td_p = Path(td)
+                src_path: Optional[Path] = None
+                model_folder: Optional[Path] = None
+                if model_id:
+                    resolved = _resolve_model_entry(str(model_id))
+                    if resolved:
+                        model_folder = resolved[0]
+                        if resolved[1].get("front") and resolved[1]["front"].is_file():
+                            src_path = resolved[1]["front"]
+                if isinstance(img_data, str) and img_data.startswith("data:image/"):
+                    src_path = td_p / "front.png"
+                    _decode_data_url(img_data, src_path)
+                if not src_path or not src_path.is_file():
+                    self._send_json({"ok": False, "error": "Load or drop a FRONT concept image first."}, 400)
+                    return
+                try:
+                    if WARM_WORKER.loaded:
+                        WARM_WORKER.unload()
+                    out_mv = td_p / "mv_out"
+                    cmd = [
+                        sys.executable, str(BASE_DIR / "mv_views.py"),
+                        "--mode", "generate",
+                        "--input", str(src_path),
+                        "--out-dir", str(out_mv),
+                        "--prompt", prompt,
+                        "--seed", str(seed),
+                    ]
+                    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+                    if proc.returncode != 0:
+                        tail = (proc.stderr or proc.stdout or "").strip()[-600:]
+                        self._send_json({"ok": False, "error": f"MV-Adapter failed: {tail}"}, 500)
+                        return
+                    meta: Dict[str, Any] = {}
+                    for ln in (proc.stdout or "").splitlines():
+                        if ln.startswith("MV_RESULT_JSON="):
+                            meta = json.loads(ln[len("MV_RESULT_JSON="):].strip())
+                    saved = {
+                        slot: (out_mv / f"{slot}.png")
+                        for slot in ("back", "left", "right", "top")
+                        if (out_mv / f"{slot}.png").is_file()
+                    }
+                    if not saved:
+                        self._send_json({"ok": False, "error": "No side views generated."}, 500)
+                        return
+                    views_b64: Dict[str, str] = {}
+                    for slot, p_out in saved.items():
+                        views_b64[slot] = "data:image/png;base64," + base64.b64encode(p_out.read_bytes()).decode("ascii")
+                        if model_folder is not None and not str(model_id).startswith("builtin:"):
+                            dst_file = model_folder / f"{slot}.png"
+                            if overwrite or not dst_file.is_file():
+                                shutil.copy2(p_out, dst_file)
+                    self._send_json({"ok": True, "views": views_b64, "backend": meta.get("backend", "mv_adapter"), "device": meta.get("device"), "views_list": sorted(saved.keys())})
+                except Exception as e:
+                    self._send_json({"ok": False, "error": str(e)}, 500)
             return
 
         if path == "/api/mask-preview":
@@ -1337,9 +1411,9 @@ class StudioHandler(BaseHTTPRequestHandler):
             front_axis = str(body.get("front_axis") or "-y")
             if front_axis not in ("-y", "+y", "-x", "+x"):
                 front_axis = "-y"
-            uv_mode = str(body.get("uv_mode") or ("box" if mode in ("prop", "modular") else "front_back"))
+            uv_mode = str(body.get("uv_mode") or "blend")
             if uv_mode not in ("front_back", "quad", "box", "blend"):
-                uv_mode = "front_back"
+                uv_mode = "blend"
             pivot = str(body.get("pivot") or ("wrist" if mode == "hand" else "bottom"))
             if pivot not in ("bottom", "center", "handle", "wrist"):
                 pivot = "bottom"
@@ -1486,9 +1560,9 @@ class StudioHandler(BaseHTTPRequestHandler):
             front_axis = str(body.get("front_axis") or "-y")
             if front_axis not in ("-y", "+y", "-x", "+x"):
                 front_axis = "-y"
-            uv_mode = str(body.get("uv_mode") or ("box" if mode in ("prop", "modular") else "front_back"))
+            uv_mode = str(body.get("uv_mode") or "blend")
             if uv_mode not in ("front_back", "quad", "box", "blend"):
-                uv_mode = "front_back"
+                uv_mode = "blend"
             pivot = str(body.get("pivot") or ("wrist" if mode == "hand" else "bottom"))
             if pivot not in ("bottom", "center", "handle", "wrist"):
                 pivot = "bottom"
@@ -1789,7 +1863,7 @@ class StudioHandler(BaseHTTPRequestHandler):
                         "tex_size": int(settings.get("tex_size", 512)),
                         "visual_style": vs,
                         "ps1": (vs == "ps1_retro"),
-                        "uv_mode": str(settings.get("uv_mode", "box")),
+                        "uv_mode": str(settings.get("uv_mode", "blend")),
                         "pivot": str(settings.get("pivot", "bottom")),
                         "normal_mode": "project",
                         "normal_strength": 1.0,

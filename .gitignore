@@ -10,6 +10,7 @@ __pycache__/
 # Model weights & generated user assets
 weights/
 output/
+mv_adapter/
 *.safetensors
 *.ckpt
 *.onnx

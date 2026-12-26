@@ -1,0 +1,459 @@
+#!/usr/bin/env python3
+"""
+mv_views.py
+Cross-GPU, zero-nvdiffrast optional multi-view side-image generator for TripoSG Studio.
+
+Supports two 100% optional backends (neither is auto-downloaded or bundled):
+  1. MV-Adapter (Apache-2.0, commercial-friendly):
+     Clone https://github.com/huanngzh/MV-Adapter into ./mv_adapter (or set TRIPOSG_MVADAPTER_DIR).
+     Runs MVAdapterI2MVSDXLPipeline directly on ANY backend (NVIDIA CUDA, Intel Arc XPU,
+     AMD ROCm, Apple Silicon MPS, or CPU) — NO nvdiffrast, NO cvcuda, NO BiRefNet, NO extra
+     pip installs required!
+  2. Custom external command hook (TRIPOSG_MV_CMD):
+     Receives --input <front.png> --out-dir <dir> --prompt <text> --seed <int>.
+     Expects any subset of: back.png, left.png, right.png, top.png.
+     (Note: Zero123++ weights are CC-BY-NC 4.0, so they are NOT bundled as defaults.)
+"""
+
+from __future__ import annotations
+
+import argparse
+import gc
+import importlib.util
+import json
+import os
+import shlex
+import subprocess
+import sys
+import types
+from pathlib import Path
+from typing import Any, Dict, Optional, Tuple
+
+BASE_DIR = Path(__file__).resolve().parent
+os.environ.setdefault("HF_HOME", str(BASE_DIR / ".hf_cache"))
+os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+if os.environ.get("SSL_CERT_FILE") and not os.environ.get("REQUESTS_CA_BUNDLE"):
+    os.environ["REQUESTS_CA_BUNDLE"] = os.environ["SSL_CERT_FILE"]
+
+
+def locate_mvadapter_dir() -> Optional[Path]:
+    env_dir = os.environ.get("TRIPOSG_MVADAPTER_DIR", "").strip()
+    candidates = []
+    if env_dir:
+        candidates.append(Path(env_dir).expanduser())
+    candidates.append(BASE_DIR / "mv_adapter")
+    for p in candidates:
+        if p.is_dir() and (p / "mvadapter" / "pipelines" / "pipeline_mvadapter_i2mv_sdxl.py").is_file():
+            return p.resolve()
+    return None
+
+
+def _pick_device(req: str = "auto") -> str:
+    import torch
+
+    r = (req or os.environ.get("TRIPOSG_DEVICE") or "auto").lower()
+    if r == "auto":
+        if torch.cuda.is_available():
+            return "cuda"
+        if hasattr(torch, "xpu") and torch.xpu.is_available():
+            return "xpu"
+        if hasattr(torch, "backends") and hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            return "mps"
+        return "cpu"
+    return r
+
+
+def _pick_dtype(device: str):
+    import torch
+
+    req = (os.environ.get("TRIPOSG_DTYPE") or "auto").lower()
+    if req == "bf16" and device != "cpu":
+        return torch.bfloat16, "bf16"
+    if req == "fp32" or device == "cpu":
+        return torch.float32, "fp32"
+    return torch.float16, "fp16"
+
+
+def _vram_gb(device: str) -> float:
+    import torch
+
+    try:
+        if device == "cuda" and torch.cuda.is_available():
+            return torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+        if device == "xpu" and hasattr(torch, "xpu") and torch.xpu.is_available():
+            return torch.xpu.get_device_properties(0).total_memory / (1024 ** 3)
+    except Exception:
+        pass
+    return 0.0
+
+
+def _empty_cache(device: str) -> None:
+    import torch
+
+    try:
+        if device == "cuda" and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        elif device == "xpu" and hasattr(torch, "xpu") and torch.xpu.is_available():
+            torch.xpu.empty_cache()
+        elif device == "mps" and hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
+            torch.mps.empty_cache()
+    except Exception:
+        pass
+
+
+def _ensure_mvadapter_stubs() -> None:
+    """Stub unused optional CUDA/plotting imports pulled eagerly by mvadapter.utils.__init__.py.
+
+    Must be called AFTER importing MVAdapterI2MVSDXLPipeline (which loads diffusers first),
+    so diffusers' own importlib checks never see a stubbed matplotlib module.
+    """
+
+    def _stub(name: str, attrs: Tuple[str, ...] = ()) -> Optional[types.ModuleType]:
+        if name in sys.modules:
+            return sys.modules[name]
+        if "." not in name and importlib.util.find_spec(name) is not None:
+            return None
+        mod = types.ModuleType(name)
+        mod.__path__ = []
+        for a in attrs:
+            setattr(mod, a, object)
+        sys.modules[name] = mod
+        return mod
+
+    nv = _stub("nvdiffrast")
+    if nv is not None:
+        nv.torch = _stub("nvdiffrast.torch")
+    _stub("cvcuda")
+    _stub("imageio")
+    mp = _stub("matplotlib")
+    if mp is not None:
+        mp.pyplot = _stub("matplotlib.pyplot")
+        mp.cm = _stub("matplotlib.cm")
+        mp.colors = _stub("matplotlib.colors", ("LinearSegmentedColormap",))
+
+
+def _prepare_reference_image(front_path: Path, size: int = 768):
+    """Cut out foreground using TripoSG Studio's color-aware mask and center on neutral gray."""
+    import numpy as np
+    from PIL import Image
+
+    if str(BASE_DIR) not in sys.path:
+        sys.path.insert(0, str(BASE_DIR))
+    from baker import _extract_fg_mask
+
+    rgb, fg = _extract_fg_mask(front_path, remove_holes=True, erode_px=1)
+    ys, xs = np.nonzero(fg)
+    if len(xs) > 0 and len(ys) > 0:
+        x0, x1 = max(0, int(xs.min()) - 1), min(rgb.shape[1], int(xs.max()) + 2)
+        y0, y1 = max(0, int(ys.min()) - 1), min(rgb.shape[0], int(ys.max()) + 2)
+        rgb = rgb[y0:y1, x0:x1]
+        fg = fg[y0:y1, x0:x1]
+
+    rgba = np.dstack([rgb, (fg.astype(np.uint8) * 255)])
+    crop = Image.fromarray(rgba, mode="RGBA")
+    cw, ch = crop.size
+    target = max(64, int(round(size * 0.90)))
+    if ch >= cw:
+        nw = max(1, int(round(cw * target / ch)))
+        nh = target
+    else:
+        nw = target
+        nh = max(1, int(round(ch * target / cw)))
+    crop = crop.resize((nw, nh), Image.Resampling.LANCZOS)
+
+    canvas = Image.new("RGBA", (size, size), (128, 128, 128, 255))
+    canvas.paste(crop, ((size - nw) // 2, (size - nh) // 2), crop)
+    return canvas.convert("RGB")
+
+
+def get_mv_status() -> Dict[str, Any]:
+    """Report availability of optional multi-view generation backends."""
+    custom_cmd = os.environ.get("TRIPOSG_MV_CMD", "").strip()
+    mva_dir = locate_mvadapter_dir()
+
+    if custom_cmd:
+        return {
+            "ready": True,
+            "backend": "custom_cmd",
+            "license": "user-configured",
+            "path": custom_cmd,
+            "supports_side_views": True,
+            "message": "Using custom multi-view generator hook (TRIPOSG_MV_CMD).",
+        }
+    if mva_dir is not None:
+        return {
+            "ready": True,
+            "backend": "mv_adapter",
+            "license": "Apache-2.0",
+            "path": str(mva_dir),
+            "supports_side_views": True,
+            "message": (
+                f"MV-Adapter ready at {mva_dir} (cross-GPU CUDA/XPU/ROCm/MPS/CPU, zero nvdiffrast). "
+                "First run downloads SDXL + MV-Adapter weights (~7.5 GB) into .hf_cache."
+            ),
+        }
+    return {
+        "ready": False,
+        "backend": "none",
+        "license": "Apache-2.0 (MV-Adapter)",
+        "path": None,
+        "supports_side_views": False,
+        "install_cmd": (
+            "git clone --depth 1 https://github.com/huanngzh/MV-Adapter.git mv_adapter\n"
+            "# Cross-GPU ready! Uses your existing .venv torch (CUDA / XPU / ROCm / MPS / CPU).\n"
+            "# No nvdiffrast, cvcuda, or extra pip packages required."
+        ),
+        "hook_env": "TRIPOSG_MV_CMD",
+        "message": (
+            "Optional AI multi-view backend not installed. "
+            "Clone MV-Adapter (Apache-2.0, works on any GPU via cross-GPU shim) into ./mv_adapter, "
+            "or set TRIPOSG_MVADAPTER_DIR / TRIPOSG_MV_CMD."
+        ),
+    }
+
+
+def slice_mvadapter_grid(grid_path: Path, out_dir: Path, num_views: int = 6) -> Dict[str, Path]:
+    """Slice an MV-Adapter horizontal multi-view strip into individual PNGs.
+
+    MV-Adapter SDXL i2mv azimuth layouts:
+      6-view: [0: 0° front, 1: 45°, 2: 90° right, 3: 180° back, 4: 270° left, 5: 315°]
+      4-view: [0: 0° front, 1: 90° right, 2: 180° back, 3: 270° left]
+    """
+    from PIL import Image
+
+    img = Image.open(grid_path).convert("RGB")
+    w, h = img.size
+    if num_views <= 0:
+        num_views = 6
+    cell_w = w // num_views
+    if cell_w < 16:
+        raise ValueError(f"MV-Adapter output image too narrow ({w}x{h}) for {num_views} views.")
+
+    if num_views == 6:
+        mapping = {"right": 2, "back": 3, "left": 4}
+    elif num_views == 4:
+        mapping = {"right": 1, "back": 2, "left": 3}
+    else:
+        raise ValueError(f"Unsupported MV-Adapter view count: {num_views}")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    saved: Dict[str, Path] = {}
+    for slot, idx in mapping.items():
+        crop = img.crop((idx * cell_w, 0, (idx + 1) * cell_w, h))
+        dst = out_dir / f"{slot}.png"
+        crop.save(dst, format="PNG")
+        saved[slot] = dst
+    return saved
+
+
+def _run_mvadapter_cross_gpu(
+    mva_dir: Path,
+    front_p: Path,
+    out_p: Path,
+    prompt: str,
+    seed: int,
+    steps: int = 30,
+    guidance_scale: float = 3.0,
+    resolution: Optional[int] = None,
+    req_device: str = "auto",
+) -> Tuple[Dict[str, Path], Dict[str, Any]]:
+    import torch
+
+    device = _pick_device(req_device)
+    dtype, dtype_name = _pick_dtype(device)
+    vram_gb = _vram_gb(device)
+
+    env_res = os.environ.get("TRIPOSG_MV_RES", "").strip()
+    if resolution is not None:
+        size = int(resolution)
+    elif env_res.isdigit():
+        size = int(env_res)
+    else:
+        size = 512 if (device == "cuda" and 0.0 < vram_gb < 10.0) else 768
+
+    if str(mva_dir) not in sys.path:
+        sys.path.insert(0, str(mva_dir))
+
+    from diffusers import AutoencoderKL
+    from mvadapter.pipelines.pipeline_mvadapter_i2mv_sdxl import MVAdapterI2MVSDXLPipeline
+    from mvadapter.schedulers.scheduling_shift_snr import ShiftSNRScheduler
+
+    _ensure_mvadapter_stubs()
+    from mvadapter.utils.geometry import get_plucker_embeds_from_cameras_ortho
+    from mvadapter.utils.mesh_utils.camera import get_orthogonal_camera
+
+    base_model = os.environ.get("TRIPOSG_MV_BASE_MODEL", "stabilityai/stable-diffusion-xl-base-1.0")
+    vae_model = os.environ.get("TRIPOSG_MV_VAE_MODEL", "madebyollin/sdxl-vae-fp16-fix")
+    adapter_repo = os.environ.get("TRIPOSG_MV_ADAPTER_REPO", "huanngzh/mv-adapter")
+    azimuth_deg = [0, 90, 180, 270]
+    num_views = len(azimuth_deg)
+
+    print(
+        f"[MV-ADAPTER] device={device} dtype={dtype_name} vram={vram_gb:.1f}GB "
+        f"res={size} views={num_views} steps={steps}",
+        flush=True,
+    )
+
+    vae = AutoencoderKL.from_pretrained(vae_model, torch_dtype=dtype)
+    pipe = MVAdapterI2MVSDXLPipeline.from_pretrained(base_model, vae=vae, torch_dtype=dtype)
+    pipe.scheduler = ShiftSNRScheduler.from_scheduler(
+        pipe.scheduler,
+        shift_mode="interpolated",
+        shift_scale=8.0,
+    )
+    pipe.init_custom_adapter(num_views=num_views)
+    pipe.load_custom_adapter(adapter_repo, weight_name="mvadapter_i2mv_sdxl.safetensors")
+
+    pipe.enable_vae_slicing()
+    pipe.enable_vae_tiling()
+    try:
+        pipe.enable_attention_slicing("auto")
+    except Exception:
+        pass
+
+    if device == "cuda" and 0.0 < vram_gb < 14.0:
+        pipe.enable_model_cpu_offload()
+        pipe.cond_encoder.to(device=device, dtype=dtype)
+    else:
+        pipe.to(device=device, dtype=dtype)
+        pipe.cond_encoder.to(device=device, dtype=dtype)
+
+    cams = get_orthogonal_camera(
+        elevation_deg=[0] * num_views,
+        distance=[1.8] * num_views,
+        left=-0.55,
+        right=0.55,
+        bottom=-0.55,
+        top=0.55,
+        azimuth_deg=[a - 90 for a in azimuth_deg],
+        device=device,
+    )
+    plucker = get_plucker_embeds_from_cameras_ortho(cams.c2w, [1.1] * num_views, size)
+    control_images = ((plucker + 1.0) / 2.0).clamp(0, 1).to(device=device, dtype=dtype)
+
+    ref_img = _prepare_reference_image(front_p, size=size)
+    try:
+        generator = torch.Generator(device=device).manual_seed(int(seed))
+    except Exception:
+        generator = torch.Generator().manual_seed(int(seed))
+
+    with torch.inference_mode():
+        images = pipe(
+            prompt,
+            height=size,
+            width=size,
+            num_inference_steps=int(steps),
+            guidance_scale=float(guidance_scale),
+            num_images_per_prompt=num_views,
+            control_image=control_images,
+            control_conditioning_scale=1.0,
+            reference_image=ref_img,
+            reference_conditioning_scale=1.0,
+            negative_prompt="watermark, ugly, deformed, noisy, blurry, low contrast, text",
+            **({"generator": generator} if int(seed) >= 0 else {}),
+        ).images
+
+    slot_map = {1: "right", 2: "back", 3: "left"}
+    saved: Dict[str, Path] = {}
+    for idx, slot in slot_map.items():
+        if idx < len(images):
+            dst = out_p / f"{slot}.png"
+            images[idx].convert("RGB").save(dst, format="PNG")
+            saved[slot] = dst
+
+    del pipe, vae, control_images
+    gc.collect()
+    _empty_cache(device)
+
+    return saved, {
+        "backend": "mv_adapter",
+        "license": "Apache-2.0",
+        "device": device,
+        "dtype": dtype_name,
+        "resolution": size,
+        "num_views": num_views,
+        "views": sorted(saved.keys()),
+    }
+
+
+def generate_side_views(
+    front_path: Path,
+    out_dir: Path,
+    prompt: str = "",
+    seed: int = 42,
+    steps: int = 30,
+    resolution: Optional[int] = None,
+    device: str = "auto",
+) -> Tuple[Dict[str, Path], Dict[str, Any]]:
+    """Generate consistent back/left/right side views from a single front image on any GPU."""
+    front_p = Path(front_path).resolve()
+    out_p = Path(out_dir).resolve()
+    if not front_p.is_file():
+        raise FileNotFoundError(f"Front image not found: {front_p}")
+    out_p.mkdir(parents=True, exist_ok=True)
+
+    status = get_mv_status()
+    if not status["ready"]:
+        raise RuntimeError(status["message"])
+
+    eff_prompt = (prompt or "clean 3D game asset, neutral studio lighting").strip()
+    if status["backend"] == "custom_cmd":
+        cmd = shlex.split(str(status["path"]), posix=(os.name != "nt"))
+        cmd.extend(["--input", str(front_p), "--out-dir", str(out_p), "--prompt", eff_prompt, "--seed", str(int(seed))])
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if proc.returncode != 0:
+            raise RuntimeError(f"Custom multi-view hook failed (exit={proc.returncode}): {proc.stderr.strip()[-400:]}")
+        saved: Dict[str, Path] = {}
+        for slot in ("back", "left", "right", "top"):
+            cand = out_p / f"{slot}.png"
+            if cand.is_file():
+                saved[slot] = cand
+        if not saved:
+            raise RuntimeError("Custom multi-view hook succeeded but wrote none of back/left/right/top.png.")
+        return saved, {"backend": "custom_cmd", "views": sorted(saved.keys())}
+
+    return _run_mvadapter_cross_gpu(
+        mva_dir=Path(str(status["path"])),
+        front_p=front_p,
+        out_p=out_p,
+        prompt=eff_prompt,
+        seed=seed,
+        steps=steps,
+        resolution=resolution,
+        req_device=device,
+    )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Cross-GPU optional multi-view side-image generator (MV-Adapter / custom hook)")
+    parser.add_argument("--mode", choices=["doctor", "generate"], default="doctor")
+    parser.add_argument("--input", default=None)
+    parser.add_argument("--out-dir", default=None)
+    parser.add_argument("--prompt", default="")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--steps", type=int, default=30)
+    parser.add_argument("--resolution", type=int, default=None)
+    parser.add_argument("--device", choices=["auto", "cuda", "xpu", "mps", "cpu"], default="auto")
+    args = parser.parse_args()
+
+    if args.mode == "doctor":
+        st = get_mv_status()
+        print(json.dumps(st, ensure_ascii=False, indent=2))
+        sys.exit(0 if st["ready"] else 1)
+
+    if not args.input or not args.out_dir:
+        parser.error("--mode generate requires --input and --out-dir")
+    saved, meta = generate_side_views(
+        Path(args.input),
+        Path(args.out_dir),
+        prompt=args.prompt,
+        seed=args.seed,
+        steps=args.steps,
+        resolution=args.resolution,
+        device=args.device,
+    )
+    print("MV_RESULT_JSON=" + json.dumps({"ok": True, "files": {k: str(v) for k, v in saved.items()}, **meta}, ensure_ascii=False), flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,12 +1,22 @@
-# TripoSG Studio (`tripoSGGUI`) — v1.2.1
+# TripoSG Studio (`tripoSGGUI`) — v1.2.2
 
-A **100% offline, MIT-licensed, cross-GPU / cross-OS** local web GUI for turning **concept images (Front + optional Back / Left / Right / Top + dual Normal maps)** into textured, rigged, animated, and stage-assembled **game-ready `.glb` assets** using **[TripoSG](https://github.com/VAST-AI-Research/TripoSG)** + **Blender 4.2+/5.x** + **Three.js**.
+A **100% offline, MIT-licensed, cross-GPU / cross-OS** local web GUI for turning **concept images (Front + optional Back / Left / Right / Top + dual Normal maps)** into watertight, textured, rigged, animated, and stage-assembled **game-ready `.glb` assets** using **[TripoSG](https://github.com/VAST-AI-Research/TripoSG)** + **Blender 4.2+/5.x** + **Three.js**.
 
 No subscriptions, no cloud credits, no CDN requests, no non-commercial weights.
 
-![TripoSG Studio v1.2.1](docs/screenshot_studio.png)
+![TripoSG Studio v1.2.2](docs/screenshot_studio.png)
 
 ---
+
+## What's New in v1.2.2
+
+- **Adaptive Watertight `Mesh Repair` (`baker.py`)** — automatically measures raw mesh `fill` ratio & `non_manifold` count in Blender and picks **`solid_full`** (`SOLIDIFY` + `VOXEL` + smooth, for hollow walls/buildings), **`solid_thin`** (for spoked carts/canopies), or **`vox_only`** (for solid characters/hands). Replaces the old `DISSOLVE` pass with **2-stage triangulated `COLLAPSE`**, hitting your exact `target_faces` with **`0` non-manifold edges**, **`0` boundary holes**, and up to **`3.8×` faster baking**.
+- **`Seamless Blend (Smart UV)` Default (`uv_mode="blend"`)** — unwraps clean non-overlapping `Smart UV Project` islands, smoothly blends all available views (`Front`, `Back`, `Left`, `Right`, `Top`) using vertex normals + orthographic Z-buffer visibility checks, bridges narrow grazing side seams with Telea inpainting, and Voronoi-pads UV gutters. Also fixed quad-atlas roof/canopy UV projection without a `TOP` image.
+- **Optional AI Multi-View Side Generator (`mv_views.py` — `AI Views`)** — click **`AI Views`** next to `Mask Preview` to synthesize missing `BACK` / `LEFT` / `RIGHT` views via optional **`MV-Adapter` (Apache-2.0)** (`TRIPOSG_MVADAPTER_DIR` or `git clone --depth 1 https://github.com/huanngzh/MV-Adapter.git mv_adapter` — **cross-GPU CUDA / Intel Arc XPU / AMD ROCm / MPS / CPU**, zero `nvdiffrast`, zero `cvcuda`, zero extra pip installs!) or a custom hook (`TRIPOSG_MV_CMD` for Era3D, ComfyUI, or user-supplied Zero123++ — note Zero123++ weights are `CC-BY-NC 4.0` and not bundled).
+- **Smart Color-Aware `Edge Defringe`** — replaces blind `2 px` silhouette erosion with color-aware boundary defringing (default **`1 px`**) that keeps thin dark ink outlines, brackets, arrows, and chains intact while removing halo fringes and tiny enclosed pure-white gaps.
+- **`Prop` Rig Safety & Live Status Badges** — opening unrigged props or clicking **`+ New`** now cleanly resets `Auto-Rig` / `Auto-Animate` to `OFF` (`Static / None`); live summary badges warn immediately (`! biped on prop`) on mismatches.
+- **Fresh Install & Dual-GPU Fix** — added missing `omegaconf` & `tqdm` to `requirements.txt`; `install.bat` and `install.sh` now list all detected GPUs, prompt for backend (`CUDA` / `XPU` / `ROCm` / `CPU`), recommend **Intel Arc XPU** when paired with a `< 8 GB` NVIDIA GPU, and cleanly swap `torch` wheels when changing backends.
+- **Expanded `tests/` Suite** — **26** stdlib `unittest` checks (masking, dark-outline defringe regression, watertight `Mesh Repair` & `Seamless Blend` contracts, `mv_views` strip slicing, gray-canvas prep & cross-GPU stub checks, rig/anim & GLB axes) + Playwright E2E `smoke_ui.mjs`.
 
 ## What's New in v1.2.1
 
@@ -44,7 +54,7 @@ No subscriptions, no cloud credits, no CDN requests, no non-commercial weights.
   | `lowpoly_flat` | Flat faceted • Linear | 3,500 tris • 512 px |
   | `ps1_retro` | Flat • RGB555 • Nearest | 2,500 tris • 256 px |
   | `pixel_3d` | Flat • 24-bit • Nearest | 4,000 tris • 256 px |
-- **Asset Type Presets:** `Creature`, `Prop`, `Hand`, `Head`, `Modular`, `Raw Mesh` with **`Scale By`** (`Vertical Height`, `Longest Axis`, `Modular Grid Snap`), **`Pivot Origin`** (`Floor`, `Center`, `Grip / Handle`, `Wrist / Cuff`), **`UV Projection`** (`Front / Back`, `4-View`, `Box / Tri-Planar`), 2-stage curvature-safe decimation, and optional **`gltfpack`** compression.
+- **Asset Type Presets:** `Creature`, `Prop`, `Hand`, `Head`, `Modular`, `Raw Mesh` with **`Scale By`** (`Vertical Height`, `Longest Axis`, `Modular Grid Snap`), **`Pivot Origin`** (`Floor`, `Center`, `Grip / Handle`, `Wrist / Cuff`), **`UV Projection`** (**`Seamless Blend (Smart UV)`** default, `Front / Back`, `4-View`, `Box / Tri-Planar`), **`Mesh Repair`** (`Auto (Watertight)`, `Solidify`, `Voxel Remesh`, `Direct Collapse`), exact-count 2-stage triangulated decimation, and optional **`gltfpack`** compression.
 
 ![Live Cutout Mask Preview](docs/screenshot_mask_preview.png)
 
@@ -166,6 +176,9 @@ See **[PROMPT_GUIDE.md](PROMPT_GUIDE.md)** for the **7 universal rules** and cop
 | `BLENDER_BIN` | Auto-detected | Path to `blender` executable |
 | `GLTFPACK_BIN` | `PATH` lookup | Optional path to `gltfpack` binary |
 | `TRIPOSG_UNIRIG_CMD` | *(unset)* | Optional external CUDA neural auto-rigger command hook |
+| `TRIPOSG_MVADAPTER_DIR` | `./mv_adapter` | Optional clone of Apache-2.0 `huanngzh/MV-Adapter` for **`AI Views`** |
+| `TRIPOSG_MV_RES` | `768` *(512 <10 GB CUDA)* | Resolution for **`AI Views`** multi-view generation |
+| `TRIPOSG_MV_CMD` | *(unset)* | Optional custom command hook for **`AI Views`** (Era3D, ComfyUI, etc.) |
 
 ---
 

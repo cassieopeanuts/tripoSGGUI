@@ -1525,7 +1525,7 @@ def project_bake(
     scale_mode: str = "height",
     snap_grid: float = 2.0,
     tex_size: int = 512,
-    uv_mode: str = "front_back",
+    uv_mode: str = "blend",
     pivot: str = "bottom",
     front_axis: str = "-y",
     ps1: bool = False,
@@ -1909,7 +1909,7 @@ def main() -> None:
     parser.add_argument("--target-faces", type=int, default=8000)
     parser.add_argument("--target-height", type=float, default=1.75)
     parser.add_argument("--tex-size", type=int, default=512)
-    parser.add_argument("--uv-mode", choices=["front_back", "quad", "box", "blend"], default="front_back")
+    parser.add_argument("--uv-mode", choices=["front_back", "quad", "box", "blend"], default="blend")
     parser.add_argument("--pivot", choices=["bottom", "center", "handle", "wrist"], default="bottom")
     parser.add_argument("--front-axis", choices=["-y", "+y", "-x", "+x"], default="-y")
     parser.add_argument("--ps1", action="store_true")

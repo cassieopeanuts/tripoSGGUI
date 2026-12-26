@@ -606,7 +606,7 @@ function applyPreset(name, overwriteControls = true) {
       $('tex-size').value = '512';
       $('target-height').value = '1.75';
       if ($('scale-mode')) $('scale-mode').value = 'height';
-      $('uv-mode').value = 'front_back';
+      $('uv-mode').value = 'blend';
       $('pivot-mode').value = 'bottom';
       if ($('visual-style')) $('visual-style').value = name === 'ps1' ? 'ps1_retro' : ($('visual-style').value || 'pbr_clean');
     } else if (uiMode === 'prop') {
@@ -614,14 +614,14 @@ function applyPreset(name, overwriteControls = true) {
       $('tex-size').value = '512';
       $('target-height').value = '1.0';
       if ($('scale-mode')) $('scale-mode').value = 'height';
-      $('uv-mode').value = 'box';
+      $('uv-mode').value = 'blend';
       $('pivot-mode').value = 'bottom';
     } else if (uiMode === 'hand') {
       setTargetFaces(8000);
       $('tex-size').value = '512';
       $('target-height').value = '0.42';
       if ($('scale-mode')) $('scale-mode').value = 'longest';
-      $('uv-mode').value = 'front_back';
+      $('uv-mode').value = 'blend';
       $('pivot-mode').value = 'wrist';
       if ($('opt-auto-pbr')) $('opt-auto-pbr').checked = true;
     } else if (uiMode === 'head') {
@@ -629,7 +629,7 @@ function applyPreset(name, overwriteControls = true) {
       $('tex-size').value = '512';
       $('target-height').value = '0.38';
       if ($('scale-mode')) $('scale-mode').value = 'height';
-      $('uv-mode').value = 'front_back';
+      $('uv-mode').value = 'blend';
       $('pivot-mode').value = 'bottom';
     } else if (uiMode === 'modular') {
       setTargetFaces(6000);
@@ -637,7 +637,7 @@ function applyPreset(name, overwriteControls = true) {
       $('target-height').value = '2.0';
       if ($('scale-mode')) $('scale-mode').value = 'grid';
       if ($('snap-grid')) $('snap-grid').value = '2.0';
-      $('uv-mode').value = 'box';
+      $('uv-mode').value = 'blend';
       $('pivot-mode').value = 'bottom';
     }
     syncRigDefaultsForMode(uiMode);
@@ -751,7 +751,7 @@ function populateFormFromModel(m) {
   if ($('hole-fill')) $('hole-fill').value = p.hole_fill === 'inpaint' ? 'inpaint' : 'voronoi';
   if ($('mesh-repair')) $('mesh-repair').value = ['auto', 'solid', 'remesh', 'direct'].includes(p.mesh_repair) ? p.mesh_repair : 'auto';
   if (p.uv_mode) $('uv-mode').value = p.uv_mode;
-  else $('uv-mode').value = m.mode === 'prop' ? 'box' : 'front_back';
+  else $('uv-mode').value = 'blend';
   if (p.pivot) $('pivot-mode').value = p.pivot;
   else $('pivot-mode').value = 'bottom';
   if ($('normal-mode')) $('normal-mode').value = p.normal_mode || 'project';
@@ -882,6 +882,7 @@ function startNewModel(focusName = true) {
   state.jointOverrides = {};
   state.vpChannel = 'pbr';
   if ($('vp-channel')) $('vp-channel').value = 'pbr';
+  if ($('uv-mode')) $('uv-mode').value = 'blend';
   if ($('model-name')) $('model-name').value = '';
   for (const s of ['front', 'back', 'left', 'right', 'top', 'normal', 'normal_back']) {
     setSlotPreview(s, null);
@@ -2015,7 +2016,7 @@ $('mm-erode-px')?.addEventListener('input', (e) => {
 
 window.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
-    for (const id of ['rename-modal', 'delete-modal', 'mask-modal', 'atlas-modal', 'batch-modal']) {
+    for (const id of ['rename-modal', 'delete-modal', 'mask-modal', 'atlas-modal', 'batch-modal', 'mv-modal']) {
       const el = $(id);
       if (el && !el.classList.contains('hidden')) { el.classList.add('hidden'); return; }
     }
@@ -2066,6 +2067,83 @@ initStageHooks({
     $('btn-light-panel')?.classList.remove('active');
   },
   onExitStage: () => updateTopbarForModel(state.selectedModel),
+});
+
+// Optional AI Multi-View Side Generator (MV-Adapter Apache-2.0 / TRIPOSG_MV_CMD)
+function closeMvModal() {
+  $('mv-modal')?.classList.add('hidden');
+}
+$('btn-close-mv')?.addEventListener('click', closeMvModal);
+$('mv-modal')?.addEventListener('click', (e) => { if (e.target === $('mv-modal')) closeMvModal(); });
+$('btn-mv-views')?.addEventListener('click', async () => {
+  if (!_slotHasImage('front')) {
+    toast('Load or drop a FRONT concept image first!', 'err');
+    return;
+  }
+  $('mv-modal')?.classList.remove('hidden');
+  const banner = $('mv-status-banner');
+  const setupBox = $('mv-setup-box');
+  const runBox = $('mv-run-box');
+  if (banner) banner.textContent = 'Checking optional multi-view backend...';
+  setupBox?.classList.add('hidden');
+  runBox?.classList.add('hidden');
+  try {
+    const res = await fetch('/api/mv-status');
+    const st = await res.json();
+    if (st.ready) {
+      if (banner) banner.textContent = `${st.backend} ready (${st.license}). Generates back/left/right views for Seamless Blend.`;
+      if ($('mv-prompt') && !$('mv-prompt').value) $('mv-prompt').value = $('model-name')?.value || '';
+      runBox?.classList.remove('hidden');
+    } else {
+      if (banner) banner.textContent = st.message || 'Optional AI multi-view backend not installed.';
+      if ($('mv-install-cmd')) $('mv-install-cmd').textContent = st.install_cmd || '';
+      setupBox?.classList.remove('hidden');
+    }
+  } catch (err) {
+    if (banner) banner.textContent = `Status check failed: ${err.message || err}`;
+  }
+});
+$('btn-mv-run')?.addEventListener('click', async () => {
+  const btn = $('btn-mv-run');
+  if (!btn) return;
+  btn.disabled = true;
+  btn.textContent = 'Generating views...';
+  try {
+    const overwrite = !!$('mv-overwrite')?.checked;
+    const payload = {
+      image_data_url: state.frontDataUrl || undefined,
+      model_id: state.selectedModel?.id || undefined,
+      prompt: $('mv-prompt')?.value || '',
+      seed: parseInt($('mv-seed')?.value || '42', 10) || 42,
+      overwrite,
+    };
+    const res = await fetch('/api/mv-views', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      toast(data.error || 'Multi-view generation failed', 'err');
+      return;
+    }
+    let loaded = 0;
+    for (const slot of ['back', 'left', 'right', 'top']) {
+      if (data.views?.[slot] && (overwrite || !_slotHasImage(slot))) {
+        state[`${slot}DataUrl`] = data.views[slot];
+        state[`${slot}Cleared`] = false;
+        setSlotPreview(slot, data.views[slot]);
+        loaded++;
+      }
+    }
+    closeMvModal();
+    toast(`Generated ${loaded} view(s) — click Re-Bake with Seamless Blend!`, 'ok');
+  } catch (err) {
+    toast(`Multi-view error: ${err.message || err}`, 'err');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Generate Side / Back Views';
+  }
 });
 
 // ---------------- Boot ----------------

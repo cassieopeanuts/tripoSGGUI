@@ -68,7 +68,10 @@
       <section class="panel" id="concept-views-panel">
         <div class="panel-head">
           <span>Concept Views</span>
-          <button type="button" id="btn-mask-preview" class="mini-btn" title="Live cutout mask preview before baking">Mask Preview</button>
+          <div style="display:flex;gap:4px;">
+            <button type="button" id="btn-mv-views" class="mini-btn" title="Generate consistent side/back views via optional MV-Adapter (Apache-2.0)">AI Views</button>
+            <button type="button" id="btn-mask-preview" class="mini-btn" title="Live cutout mask preview before baking">Mask Preview</button>
+          </div>
         </div>
         <div class="drop-grid">
           <div class="dropzone" id="drop-front" data-slot="front" tabindex="0">
@@ -253,10 +256,10 @@
           <div>
             <label class="field-label" for="uv-mode">UV Projection</label>
             <select id="uv-mode" class="select-input">
-              <option value="front_back" selected>Front / Back</option>
+              <option value="front_back">Front / Back</option>
               <option value="quad">4-View (F/B/L/R)</option>
               <option value="box">Box / Tri-Planar</option>
-              <option value="blend">Seamless Blend (Smart UV)</option>
+              <option value="blend" selected>Seamless Blend (Smart UV)</option>
             </select>
           </div>
           <div>
@@ -865,6 +868,40 @@
         <div style="display:flex;gap:8px;justify-content:flex-end;">
           <button type="button" id="btn-delete-cancel" class="btn btn-ghost btn-sm">Cancel</button>
           <button type="button" id="btn-delete-confirm" class="btn btn-danger-solid btn-sm">Delete</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal hidden" id="mv-modal">
+    <div class="modal-card modal-card-sm">
+      <div class="modal-head">
+        <span>AI Multi-View Side Generator</span>
+        <button type="button" id="btn-close-mv" class="mini-btn">×</button>
+      </div>
+      <div class="modal-body" style="display:flex;flex-direction:column;align-items:stretch;gap:10px;">
+        <div id="mv-status-banner" style="font-size:11.5px;line-height:1.45;padding:8px 10px;border-radius:7px;background:#0d1018;border:1px solid var(--border);color:#cbd5e1;">Checking backend...</div>
+        <div id="mv-setup-box" class="hidden" style="display:flex;flex-direction:column;gap:6px;">
+          <div style="font-size:11px;color:var(--muted);">Optional Apache-2.0 install (never auto-downloaded):</div>
+          <pre id="mv-install-cmd" style="margin:0;padding:8px;border-radius:6px;background:#090b10;border:1px solid var(--border);font-size:10.5px;color:#93c5fd;white-space:pre-wrap;user-select:all;"></pre>
+          <div style="font-size:10.5px;color:var(--muted);line-height:1.4;">Power users may also set <code>TRIPOSG_MV_CMD</code> to plug in custom tools (e.g. Zero123++, Era3D, ComfyUI). Note: Zero123++ weights are CC-BY-NC 4.0.</div>
+        </div>
+        <div id="mv-run-box" class="hidden" style="display:flex;flex-direction:column;gap:8px;">
+          <div>
+            <label class="field-label" for="mv-prompt">Prompt (optional)</label>
+            <input id="mv-prompt" class="text-input" type="text" placeholder="e.g. cute tabby cat with red bandana" />
+          </div>
+          <div class="two-col">
+            <div>
+              <label class="field-label" for="mv-seed">Seed</label>
+              <input id="mv-seed" class="text-input" type="number" value="42" />
+            </div>
+            <label class="check-row" style="align-self:end;font-size:11px;">
+              <input id="mv-overwrite" type="checkbox" />
+              <span>Overwrite filled slots</span>
+            </label>
+          </div>
+          <button type="button" id="btn-mv-run" class="btn btn-primary btn-sm" style="padding:7px 14px;">Generate Side / Back Views</button>
         </div>
       </div>
     </div>
