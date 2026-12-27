@@ -993,7 +993,7 @@ def _run_mv_views_job(
         _append_log(f"[MV] $ {' '.join(cmd)}")
 
         env = _worker_env()
-        env["TQDM_DISABLE"] = "0"
+        env["TQDM_DISABLE"] = "1"
         proc = subprocess.Popen(
             cmd,
             cwd=str(HERE),
@@ -1039,12 +1039,16 @@ def _run_mv_views_job(
                         _set_job(stage="AI Views: Moving pipeline to GPU...", progress=38)
                     elif "Generating " in ln and "views (" in ln:
                         _set_job(stage="AI Views: Generating side & back views...", progress=42)
+                    elif "Decoding " in ln and "views on" in ln:
+                        _set_job(stage="AI Views: Decoding generated images...", progress=80 if auto_rebake else 94)
+                    elif "Decoded " in ln and ln.endswith(".png"):
+                        _set_job(stage=f"AI Views: {ln.replace('[MV-ADAPTER] ', '')}", progress=82 if auto_rebake else 96)
                     else:
                         m = step_re.search(ln)
                         if m:
                             cur, tot = int(m.group(1)), max(1, int(m.group(2)))
-                            span = 30.0 if auto_rebake else 52.0
-                            pct = min(94, 42 + int(span * cur / tot))
+                            span = 30.0 if auto_rebake else 48.0
+                            pct = min(92, 42 + int(span * cur / tot))
                             _set_job(stage=f"AI Views: Diffusion step {cur}/{tot}...", progress=pct)
             rc = proc.wait()
         finally:

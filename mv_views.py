@@ -416,7 +416,7 @@ def _run_mvadapter_cross_gpu(
     import inspect as _inspect
 
     def _on_step(_pipe: Any, step_idx: int, _t: Any, cb_kwargs: Dict[str, Any]) -> Dict[str, Any]:
-        print(f"[MV-ADAPTER] Step {step_idx + 1}/{int(steps)}", flush=True)
+        print(f"\n[MV-ADAPTER] Step {step_idx + 1}/{int(steps)}", flush=True)
         return cb_kwargs
 
     pipe_kwargs: Dict[str, Any] = {
@@ -465,14 +465,24 @@ def _run_mvadapter_cross_gpu(
     from PIL import Image as _PILImage
     import numpy as _np
 
+    # Move VAE to CPU fp32 on Intel XPU to avoid known LevelZero/oneDNN VAE decode hangs
+    # (takes ~6-12s for 3 views on CPU with zero VRAM usage and exact quality).
+    decode_device = "cpu" if device == "xpu" else device
+    decode_dtype = torch.float32 if decode_device == "cpu" else vae_mod.dtype
+    try:
+        vae_mod = vae_mod.to(device=decode_device, dtype=decode_dtype)
+    except Exception:
+        decode_device = device
+        decode_dtype = vae_mod.dtype
+
     slot_map = {1: "right", 2: "back", 3: "left"}
     saved: Dict[str, Path] = {}
-    print(f"[MV-ADAPTER] Decoding {len(slot_map)} views cleanly (UNet freed)...", flush=True)
+    print(f"[MV-ADAPTER] Decoding {len(slot_map)} views on {decode_device} ({str(decode_dtype).replace('torch.', '')})...", flush=True)
     with torch.inference_mode():
         for idx, slot in slot_map.items():
             if idx >= latents.shape[0]:
                 continue
-            z = (latents[idx : idx + 1].to(device=device, dtype=vae_mod.dtype)) / scaling
+            z = (latents[idx : idx + 1].to(device=decode_device, dtype=decode_dtype)) / scaling
             decoded = vae_mod.decode(z, return_dict=False)[0]
             img_arr = (decoded[0].float().clamp(-1.0, 1.0) * 0.5 + 0.5).permute(1, 2, 0).cpu().numpy()
             img_u8 = (img_arr * 255.0).round().clip(0, 255).astype(_np.uint8)
