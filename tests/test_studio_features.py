@@ -75,6 +75,18 @@ class TestStudioConfigAndPresets(unittest.TestCase):
                     d2 = server._get_doctor(force=True)
                     self.assertTrue(d2["unirig_ready"])
 
+    def test_server_no_undefined_mv_helpers(self):
+        import ast
+
+        src = (Path(server.__file__).resolve()).read_text(encoding="utf-8")
+        tree = ast.parse(src, "server.py")
+        loaded = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+        self.assertNotIn("BASE_DIR", loaded)
+        self.assertNotIn("_decode_data_url", loaded)
+        self.assertIn("_decode_data_url_to_png", loaded)
+        self.assertIn("HERE", loaded)
+        self.assertIn("VENV_PY", loaded)
+
 
 if __name__ == "__main__":
     unittest.main()

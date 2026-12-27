@@ -1323,7 +1323,7 @@ class StudioHandler(BaseHTTPRequestHandler):
                             src_path = resolved[1]["front"]
                 if isinstance(img_data, str) and img_data.startswith("data:image/"):
                     src_path = td_p / "front.png"
-                    _decode_data_url(img_data, src_path)
+                    _decode_data_url_to_png(img_data, src_path)
                 if not src_path or not src_path.is_file():
                     self._send_json({"ok": False, "error": "Load or drop a FRONT concept image first."}, 400)
                     return
@@ -1332,14 +1332,22 @@ class StudioHandler(BaseHTTPRequestHandler):
                         WARM_WORKER.unload()
                     out_mv = td_p / "mv_out"
                     cmd = [
-                        sys.executable, str(BASE_DIR / "mv_views.py"),
+                        str(VENV_PY), str(HERE / "mv_views.py"),
                         "--mode", "generate",
                         "--input", str(src_path),
                         "--out-dir", str(out_mv),
                         "--prompt", prompt,
                         "--seed", str(seed),
                     ]
-                    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+                    proc = subprocess.run(
+                        cmd,
+                        cwd=str(HERE),
+                        env=_worker_env(),
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                    )
                     if proc.returncode != 0:
                         tail = (proc.stderr or proc.stdout or "").strip()[-600:]
                         self._send_json({"ok": False, "error": f"MV-Adapter failed: {tail}"}, 500)

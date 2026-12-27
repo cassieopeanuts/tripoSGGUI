@@ -1,12 +1,16 @@
-# TripoSG Studio (`tripoSGGUI`) — v1.3.0
+# TripoSG Studio (`tripoSGGUI`) — v1.3.1
 
 A **100% offline, MIT-licensed, cross-GPU / cross-OS** local web GUI for turning **concept images (Front + optional Back / Left / Right / Top + dual Normal maps)** into watertight, textured, rigged, animated, and stage-assembled **game-ready `.glb` assets** using **[TripoSG](https://github.com/VAST-AI-Research/TripoSG)** + **Blender 4.2+/5.x** + **Three.js**.
 
 No subscriptions, no cloud credits, no CDN requests, no non-commercial weights.
 
-![TripoSG Studio v1.3.0](docs/screenshot_studio.png)
+![TripoSG Studio v1.3.1](docs/screenshot_studio.png)
 
 ---
+
+## What's New in v1.3.1
+
+- **Hotfix for `/api/mv-views` (`AI Repair Seams` / `AI Views`)** — fixed `BASE_DIR` → `HERE`, `_decode_data_url` → `_decode_data_url_to_png`, and ensured `mv_views.py` runs via `VENV_PY` with `cwd=HERE` and `_worker_env()` so it always uses the configured GPU/XPU/MPS virtualenv. Added AST regression test `test_server_no_undefined_mv_helpers` (**35** unit tests total).
 
 ## What's New in v1.3.0
 
@@ -15,7 +19,7 @@ No subscriptions, no cloud credits, no CDN requests, no non-commercial weights.
 - **Saved Assets Folder Selector (`Folder`)** — click **`Folder`** in the `SAVED MODELS` header to choose any storage directory via the native OS folder picker (`Browse…`) or manual path input. Hot-switches live, reloads models and custom bone presets, and persists in gitignored `.triposg_studio_config.json` (overridden by `TRIPOSG_OUTPUT_DIR` when set).
 - **Fixed Inline Model Renaming** — editing the top **`Model Name`** box and pressing `Enter` or clicking outside now saves immediately via `POST /api/rename`, updates the library card live, flushes pending edits before `Re-Bake`, and HTML-escapes model names in card markup.
 - **Guided `?` Help System & Smart Inline Warnings** — added hover/focus **`?` tooltips** across controls, a topbar **`? Guide`** tabbed User Guide modal (`Quick Start`, `Seams & Textures`, `Rigging & Presets`, `Animations & Stage`, `Hardware & UniRig`), inline **`UniRig not configured`** warning + option label when `TRIPOSG_UNIRIG_CMD` is unset, and a **`Seamless Blend` side-view hint** when only Front/Back images are loaded.
-- **Expanded Tests & Polish** — added `tests/test_studio_features.py` (**34** unit tests total covering config precedence, preset persistence/corrupt fallback, and doctor capability flags), fixed `Edge Defringe ?` badge alignment, moved transient `.toast` notifications clear of toolbars and the Rig Guide HUD, and verified full Playwright E2E with `0` console/page errors.
+- **Expanded Tests & Polish** — added `tests/test_studio_features.py` (**35** unit tests total covering config precedence, preset persistence/corrupt fallback, doctor capability flags, and undefined-helper regression), fixed `Edge Defringe ?` badge alignment, moved transient `.toast` notifications clear of toolbars and the Rig Guide HUD, and verified full Playwright E2E with `0` console/page errors.
 
 ## What's New in v1.2.3
 
