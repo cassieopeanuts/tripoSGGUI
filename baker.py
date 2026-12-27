@@ -229,6 +229,7 @@ def _prepare_ortho_bleed(
     remove_holes: bool = True,
     erode_px: int = 1,
     fill_mode: str = "voronoi",
+    out_mask_path: Optional[Path] = None,
 ) -> None:
     import cv2
     import numpy as np
@@ -246,17 +247,46 @@ def _prepare_ortho_bleed(
 
     inv_mask = (~fg_c).astype(np.uint8)
     if inv_mask.any():
+        # Seed outward bleed from 3px INSIDE the foreground mask so JPEG/anti-aliased
+        # halo fringes on white/chroma backdrops never radiate silver-white stripes onto
+        # the 3D model's side seams. Keep original rgb_c inside fg_c untouched!
+        seed_fg = cv2.erode(fg_c.astype(np.uint8), np.ones((7, 7), np.uint8), iterations=1) > 0
+        if int(seed_fg.sum()) < max(16, int(0.15 * int(fg_c.sum()))):
+            seed_fg = cv2.erode(fg_c.astype(np.uint8), np.ones((3, 3), np.uint8), iterations=1) > 0
+        if not seed_fg.any():
+            seed_fg = fg_c
+        # Also pull outward bleed away from bright near-neutral edge pixels (common AA/ink halos)
+        # when we have plenty of interior colored pixels, without modifying fg_c itself.
+        rgb_min_c = rgb_c.min(axis=2)
+        sat_c = rgb_c.max(axis=2).astype(np.int16) - rgb_min_c.astype(np.int16)
+        border_rgb = rgb_c[~fg_c]
+        is_bright_bg = border_rgb.size > 0 and float(np.median(border_rgb)) >= 215.0
+        if is_bright_bg:
+            clean_seed = seed_fg & (~((rgb_min_c >= 190) & (sat_c <= 36)))
+            if int(clean_seed.sum()) >= max(32, int(0.35 * int(seed_fg.sum()))):
+                seed_fg = clean_seed
+
+        # Also clean the outermost 3px AA rim ring around fg_c *only* where bright desaturated halo lives
+        # so Smart UV sampling right at the silhouette never grabs pale gray-white fringe rays.
+        fg_keep = fg_c.copy()
+        if is_bright_bg:
+            fg_inner3 = cv2.erode(fg_c.astype(np.uint8), np.ones((7, 7), np.uint8), iterations=1) > 0
+            halo_ring = fg_c & (~fg_inner3) & (rgb_min_c >= 165) & (sat_c <= 42)
+            if int((fg_c & (~halo_ring)).sum()) >= int(0.60 * int(fg_c.sum())):
+                fg_keep = fg_c & (~halo_ring)
+
+        inv_seed = (~seed_fg).astype(np.uint8)
         if fill_mode == "inpaint":
-            bled = cv2.inpaint(rgb_c, inv_mask * 255, inpaintRadius=5, flags=cv2.INPAINT_TELEA)
-            bled[fg_c] = rgb_c[fg_c]
+            bled = cv2.inpaint(rgb_c, inv_seed * 255, inpaintRadius=7, flags=cv2.INPAINT_TELEA)
+            bled[fg_keep] = rgb_c[fg_keep]
         else:
-            _, labels = cv2.distanceTransformWithLabels(inv_mask, cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL)
-            fg_rgb = rgb_c[fg_c]
-            fg_lbls = labels[fg_c]
+            _, labels = cv2.distanceTransformWithLabels(inv_seed, cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL)
+            fg_rgb = rgb_c[seed_fg]
+            fg_lbls = labels[seed_fg]
             lut = np.zeros((int(labels.max()) + 1, 3), dtype=np.uint8)
             lut[fg_lbls] = fg_rgb
             bled = lut[labels]
-            bled[fg_c] = rgb_c[fg_c]
+            bled[fg_keep] = rgb_c[fg_keep]
     else:
         bled = rgb_c
 
@@ -264,6 +294,12 @@ def _prepare_ortho_bleed(
     if flip_h:
         out_img = out_img.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
     out_img.save(out_path)
+    if out_mask_path is not None:
+        mask_arr = (fg_keep.astype(np.uint8) * 255) if inv_mask.any() else np.full(fg_c.shape, 255, dtype=np.uint8)
+        m_img = Image.fromarray(mask_arr, mode="L")
+        if flip_h:
+            m_img = m_img.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+        m_img.save(out_mask_path)
 
 
 def _apply_style_post(atlas: "np.ndarray", style_name: str) -> "np.ndarray":
@@ -685,6 +721,7 @@ def _build_seamless_blend_atlas(
     tex_size: int,
     ps1: bool,
     style_name: str = "",
+    view_masks: Optional[Dict[str, Path]] = None,
 ) -> None:
     """Bake a single seamless multi-view texture onto Smart-UV-Project islands.
 
@@ -795,7 +832,8 @@ def _build_seamless_blend_atlas(
     accum_rgb = np.zeros((len(xs), 3), dtype=np.float32)
     accum_w = np.zeros((len(xs),), dtype=np.float32)
     best_vis_dot = np.full((len(xs),), -1.0, dtype=np.float32)
-    dot_floor = 0.20 if not has_side else 0.06
+    min_edge_dist = np.full((len(xs),), 999.0, dtype=np.float32)
+    dot_floor = 0.22 if not has_side else 0.06
     power = 3.2 if not has_side else 4.0
 
     for name, cdir, u_v, v_v, d_v, tu_t, tv_t, td_t in specs:
@@ -819,17 +857,38 @@ def _build_seamless_blend_atlas(
             + v_img[y1, x1].astype(np.float32) * (dx_f * dy_f)
         )
 
+        # Compute distance inside the 2D silhouette mask so outer contour ink lines
+        # get downweighted on side-facing geometry (never erasing front/back details!).
+        edge_d_sample: Optional[np.ndarray] = None
+        mp = (view_masks or {}).get(name)
+        if mp and Path(mp).is_file():
+            m_arr = np.asarray(Image.open(mp).convert("L"), dtype=np.uint8)
+            if m_arr.shape[:2] != (vh, vw):
+                m_arr = cv2.resize(m_arr, (vw, vh), interpolation=cv2.INTER_NEAREST)
+            fg_m = (m_arr > 127).astype(np.uint8)
+            dist_in = cv2.distanceTransform(fg_m, cv2.DIST_L2, 5)
+            # Normalize to 512px reference so outline rejection is resolution-independent
+            dist_norm = dist_in * (512.0 / max(1.0, float(max(vh, vw))))
+            edge_d_sample = dist_norm[y0, x0]
+
         raw_dot = nrm @ cdir
         zbuf = _build_zbuf(tu_t, tv_t, td_t)
         zy = np.clip(np.rint(v_v * (Z - 1)).astype(np.int32), 0, Z - 1)
         zx = np.clip(np.rint(u_v * (Z - 1)).astype(np.int32), 0, Z - 1)
-        # Allow small bias so self-surface curvature & thin ears stay visible
-        vis = (d_v <= zbuf[zy, zx] + 0.065).astype(np.float32)
+        # Tighter bias prevents back-facing ear/limb tips from peeking onto front forehead/chest
+        vis = (d_v <= zbuf[zy, zx] + 0.038).astype(np.float32)
 
         eff_dot = np.where(vis > 0.5, raw_dot, raw_dot - 0.5)
         best_vis_dot = np.maximum(best_vis_dot, eff_dot)
 
-        w = np.power(np.maximum(0.0, raw_dot + dot_floor), power) * (0.04 + 0.96 * vis)
+        w = np.power(np.maximum(0.0, raw_dot + dot_floor), power) * (0.03 + 0.97 * vis)
+        if edge_d_sample is not None and not has_side:
+            edge_ok = np.clip((edge_d_sample - 2.0) / 5.0, 0.0, 1.0)
+            front_keep = np.clip((raw_dot - 0.42) / 0.25, 0.0, 1.0)
+            edge_factor = np.maximum(front_keep, 0.12 + 0.88 * edge_ok)
+            w = w * edge_factor
+            side_outline = (raw_dot < 0.55) & (edge_d_sample < 4.5)
+            min_edge_dist = np.where(side_outline, np.minimum(min_edge_dist, edge_d_sample), min_edge_dist)
         accum_rgb += sampled * w[:, None]
         accum_w += w
 
@@ -848,18 +907,23 @@ def _build_seamless_blend_atlas(
         lut[labels[cov]] = atlas[cov]
         atlas = lut[labels]
 
-    # Softly bridge narrow grazing side-seam strips with Telea inpainting to eliminate barcode stretch
-    graze_thresh = 0.26 if not has_side else 0.14
-    fade_end = 0.38 if not has_side else 0.24
-    graze_px = best_vis_dot < graze_thresh
+    # Bridge grazing side-seam strips AND side-facing 2D ink contour lines with Telea inpainting
+    # so Front+Back-only models wrap cleanly in matching fur/cloth/leather colors.
+    graze_thresh = 0.34 if not has_side else 0.14
+    fade_end = 0.48 if not has_side else 0.24
+    graze_px = (best_vis_dot < graze_thresh) | ((not has_side) & (min_edge_dist < 4.5))
     if graze_px.any() and (~graze_px).any():
         graze_mask = np.zeros((H, W), dtype=np.uint8)
         graze_mask[ys[graze_px], xs[graze_px]] = 255
-        graze_mask = cv2.dilate(graze_mask, np.ones((3, 3), np.uint8), iterations=1)
-        inpainted = cv2.inpaint(atlas, graze_mask, inpaintRadius=8, flags=cv2.INPAINT_TELEA).astype(np.float32)
-        alpha_v = np.clip((fade_end - best_vis_dot) / max(1e-4, fade_end - graze_thresh), 0.0, 1.0)
-        # Smoothstep for invisible blend boundary
-        alpha_v = (alpha_v * alpha_v * (3.0 - 2.0 * alpha_v))[:, None]
+        graze_mask = cv2.dilate(graze_mask, np.ones((5, 5), np.uint8), iterations=1)
+        inpainted = cv2.inpaint(atlas, graze_mask, inpaintRadius=12, flags=cv2.INPAINT_TELEA).astype(np.float32)
+        alpha_g = np.clip((fade_end - best_vis_dot) / max(1e-4, fade_end - graze_thresh), 0.0, 1.0)
+        if not has_side:
+            alpha_e = np.clip((5.0 - min_edge_dist) / 3.0, 0.0, 1.0)
+            alpha_raw = np.maximum(alpha_g, alpha_e)
+        else:
+            alpha_raw = alpha_g
+        alpha_v = (alpha_raw * alpha_raw * (3.0 - 2.0 * alpha_raw))[:, None]
         cur_f = atlas[ys, xs].astype(np.float32)
         atlas[ys, xs] = np.clip(cur_f * (1.0 - alpha_v) + inpainted[ys, xs] * alpha_v, 0.0, 255.0).astype(np.uint8)
 
@@ -1585,27 +1649,36 @@ def project_bake(
         td_p = Path(td)
         front_bleed = td_p / "front_bleed.png"
         back_bleed = td_p / "back_bleed.png"
+        front_mask_p = td_p / "front_mask.png"
+        back_mask_p = td_p / "back_mask.png"
         back_flip_h = _should_flip_back(front_p, back_p, remove_holes=eff_holes, erode_px=eff_erode) if back_path else False
-        _prepare_ortho_bleed(front_p, front_bleed, flip_h=False, remove_holes=eff_holes, erode_px=eff_erode, fill_mode=eff_fill)
-        _prepare_ortho_bleed(back_p, back_bleed, flip_h=back_flip_h, remove_holes=eff_holes, erode_px=eff_erode, fill_mode=eff_fill)
+        _prepare_ortho_bleed(front_p, front_bleed, flip_h=False, remove_holes=eff_holes, erode_px=eff_erode, fill_mode=eff_fill, out_mask_path=front_mask_p)
+        _prepare_ortho_bleed(back_p, back_bleed, flip_h=back_flip_h, remove_holes=eff_holes, erode_px=eff_erode, fill_mode=eff_fill, out_mask_path=back_mask_p)
 
         final_atlas = Path(out_atlas).resolve() if out_atlas else (td_p / "atlas.png")
         final_atlas.parent.mkdir(parents=True, exist_ok=True)
         uv_rects = None
         blend_view_paths: Dict[str, Path] = {"front": front_bleed, "back": back_bleed}
+        blend_view_masks: Dict[str, Path] = {"front": front_mask_p, "back": back_mask_p}
         if use_blend_mode:
             if left_p:
                 left_bleed = td_p / "left_bleed.png"
-                _prepare_ortho_bleed(left_p, left_bleed, flip_h=False, remove_holes=eff_holes, erode_px=eff_erode, fill_mode=eff_fill)
+                left_mask_p = td_p / "left_mask.png"
+                _prepare_ortho_bleed(left_p, left_bleed, flip_h=False, remove_holes=eff_holes, erode_px=eff_erode, fill_mode=eff_fill, out_mask_path=left_mask_p)
                 blend_view_paths["left"] = left_bleed
+                blend_view_masks["left"] = left_mask_p
             if right_p:
                 right_bleed = td_p / "right_bleed.png"
-                _prepare_ortho_bleed(right_p, right_bleed, flip_h=False, remove_holes=eff_holes, erode_px=eff_erode, fill_mode=eff_fill)
+                right_mask_p = td_p / "right_mask.png"
+                _prepare_ortho_bleed(right_p, right_bleed, flip_h=False, remove_holes=eff_holes, erode_px=eff_erode, fill_mode=eff_fill, out_mask_path=right_mask_p)
                 blend_view_paths["right"] = right_bleed
+                blend_view_masks["right"] = right_mask_p
             if top_p:
                 top_bleed = td_p / "top_bleed.png"
-                _prepare_ortho_bleed(top_p, top_bleed, flip_h=False, remove_holes=eff_holes, erode_px=eff_erode, fill_mode=eff_fill)
+                top_mask_p = td_p / "top_mask.png"
+                _prepare_ortho_bleed(top_p, top_bleed, flip_h=False, remove_holes=eff_holes, erode_px=eff_erode, fill_mode=eff_fill, out_mask_path=top_mask_p)
                 blend_view_paths["top"] = top_bleed
+                blend_view_masks["top"] = top_mask_p
         elif use_hex_atlas or use_quad_atlas:
             left_bleed = td_p / "left_bleed.png"
             right_bleed = td_p / "right_bleed.png"
@@ -1702,6 +1775,7 @@ def project_bake(
                 tex_size=int(tex_size),
                 ps1=ps1_compat,
                 style_name=style_name,
+                view_masks=blend_view_masks,
             )
 
             normal_atlas_out: Optional[Path] = None

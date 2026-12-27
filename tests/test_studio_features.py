@@ -136,6 +136,35 @@ class TestStudioConfigAndPresets(unittest.TestCase):
                 meta = json.loads((new_f / "meta.json").read_text(encoding="utf-8"))
                 self.assertEqual(meta["name"], "First Cat 16k")
 
+    def test_ortho_bleed_seeds_away_from_white_halo_and_writes_mask(self):
+        import numpy as np
+        from PIL import Image
+        import baker
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            arr = np.full((128, 128, 3), 255, dtype=np.uint8)
+            # Saturated orange circle with 2px pale anti-aliased halo ring on pure white bg
+            yy, xx = np.ogrid[:128, :128]
+            r = np.sqrt((xx - 64) ** 2 + (yy - 64) ** 2)
+            arr[r <= 34] = (232, 226, 220)  # pale halo
+            arr[r <= 31] = (210, 100, 35)   # rich orange interior
+            src = td_p / "orange.png"
+            out_b = td_p / "bleed.png"
+            out_m = td_p / "mask.png"
+            Image.fromarray(arr, mode="RGB").save(src)
+            baker._prepare_ortho_bleed(src, out_b, remove_holes=True, erode_px=1, out_mask_path=out_m)
+            self.assertTrue(out_m.is_file())
+            bled = np.asarray(Image.open(out_b).convert("RGB"))
+            # Corner bleed must carry rich orange interior (R-B > 100), NOT pale gray/white halo!
+            corner = bled[0, 0].astype(int)
+            self.assertGreater(corner[0] - corner[2], 100)
+
+    def test_worker_uses_offline_mask_before_mit_u2net(self):
+        worker_src = (Path(server.HERE) / "worker.py").read_text(encoding="utf-8")
+        self.assertIn("from baker import _extract_fg_mask", worker_src)
+        self.assertIn('new_session("u2net")', worker_src)
+
 
 if __name__ == "__main__":
     unittest.main()

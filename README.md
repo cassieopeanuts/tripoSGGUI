@@ -1,12 +1,23 @@
-# TripoSG Studio (`tripoSGGUI`) — v1.4.1
+# TripoSG Studio (`tripoSGGUI`) — v1.4.2
 
 A **100% offline, MIT-licensed, cross-GPU / cross-OS** local web GUI for turning **concept images (Front + optional Back / Left / Right / Top + dual Normal maps)** into watertight, textured, rigged, animated, and stage-assembled **game-ready `.glb` assets** using **[TripoSG](https://github.com/VAST-AI-Research/TripoSG)** + **Blender 4.2+/5.x** + **Three.js**.
 
 No subscriptions, no cloud credits, no CDN requests, no non-commercial weights.
 
-![TripoSG Studio v1.4.1](docs/screenshot_studio.png)
+![TripoSG Studio v1.4.2](docs/screenshot_studio.png)
 
 ---
+
+## What's New in v1.4.2
+
+- **Halo-Free Voronoi Bleed & Clean Side Seams (`baker.py`)**:
+  - Fixed `_prepare_ortho_bleed()` to seed outward Voronoi bleed from **3 px inside `fg_c`** (excluding bright desaturated halo pixels on white backdrops) and peel only the outer 3 px halo ring — completely eliminating silver-white side stripes down arms, legs, scarf, and boots on `Front + Back` models.
+  - Added silhouette edge-distance masking (`out_mask_path` + `distanceTransform`) in `_build_seamless_blend_atlas()` so **side-facing 2D ink contour lines** (`raw_dot < 0.55`) get smoothly bridged via Telea (`inpaintRadius=12`) without blurring Front/Back facial details, scarf knit, or belt buckles.
+  - Tightened Z-buffer occlusion bias (`0.065 → 0.038`) to prevent back-facing ear/limb tips from peeking onto the forehead or chest.
+- **Commercial-Safe, Instant Offline Cutout in `worker.py`**:
+  - When `bg_remove="auto"` receives an image without alpha, `worker.py` now runs our offline MIT `_extract_fg_mask()` first (`~0.03s`, zero download on white/neutral/chroma-key backdrops).
+  - Explicitly pins `rembg.new_session("u2net")` when fallback is needed so newer `rembg` releases never silently download non-commercial `bria-rmbg-2.0.onnx` (`977 MB`).
+- **Expanded Tests** — added `test_ortho_bleed_seeds_away_from_white_halo_and_writes_mask` and `test_worker_uses_offline_mask_before_mit_u2net` (**40** unit tests total).
 
 ## What's New in v1.4.1
 

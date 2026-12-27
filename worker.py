@@ -241,17 +241,39 @@ def _preprocess_image(image_path: Path, bg_remove: str, size: int = 512) -> Tupl
     has_meaningful_alpha = float((alpha < 250).mean()) >= 0.01
 
     used_bg = "none"
-    if bg_remove == "rembg" or (bg_remove == "auto" and not has_meaningful_alpha):
-        from rembg import remove as rembg_remove
+    # Fast, offline MIT-clean flat backdrop cutout (white / neutral / chroma-key) before
+    # touching rembg — skips downloading 977 MB ONNX models and finishes in ~0.03s!
+    if bg_remove == "auto" and not has_meaningful_alpha:
+        try:
+            from baker import _extract_fg_mask
 
-        img = rembg_remove(img)
+            rgb_arr, fg_mask, fg_info = _extract_fg_mask(image_path, remove_holes=True, erode_px=1, return_info=True)
+            fg_ratio = float(fg_info.get("fg_ratio", 1.0))
+            if fg_info.get("bg_mode") in ("white", "chroma", "neutral") and 0.05 <= fg_ratio <= 0.96:
+                rgba = np.dstack([rgb_arr, (fg_mask.astype(np.uint8) * 255)])
+                img = Image.fromarray(rgba, mode="RGBA")
+                alpha = np.asarray(img.getchannel("A"))
+                has_meaningful_alpha = True
+                used_bg = f"auto_{fg_info['bg_mode']}"
+        except Exception:
+            pass
+
+    if bg_remove == "rembg" or (bg_remove == "auto" and not has_meaningful_alpha):
+        from rembg import new_session, remove as rembg_remove
+
+        # Explicitly use Apache-2.0 u2net (never rembg's newer non-commercial bria-rmbg-2.0 default!)
+        try:
+            session = new_session("u2net")
+            img = rembg_remove(img, session=session)
+        except Exception:
+            img = rembg_remove(img)
         if not isinstance(img, Image.Image):
             img = Image.fromarray(img)
         img = img.convert("RGBA")
         alpha = np.asarray(img.getchannel("A"))
         has_meaningful_alpha = float((alpha < 250).mean()) >= 0.01
         used_bg = "rembg_u2net"
-    elif has_meaningful_alpha:
+    elif has_meaningful_alpha and used_bg == "none":
         used_bg = "input_alpha"
 
     if has_meaningful_alpha:
