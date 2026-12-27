@@ -11,6 +11,7 @@ __pycache__/
 weights/
 output/
 mv_adapter/
+.triposg_studio_config.json
 *.safetensors
 *.ckpt
 *.onnx

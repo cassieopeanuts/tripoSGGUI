@@ -1,12 +1,21 @@
-# TripoSG Studio (`tripoSGGUI`) — v1.2.3
+# TripoSG Studio (`tripoSGGUI`) — v1.3.0
 
 A **100% offline, MIT-licensed, cross-GPU / cross-OS** local web GUI for turning **concept images (Front + optional Back / Left / Right / Top + dual Normal maps)** into watertight, textured, rigged, animated, and stage-assembled **game-ready `.glb` assets** using **[TripoSG](https://github.com/VAST-AI-Research/TripoSG)** + **Blender 4.2+/5.x** + **Three.js**.
 
 No subscriptions, no cloud credits, no CDN requests, no non-commercial weights.
 
-![TripoSG Studio v1.2.3](docs/screenshot_studio.png)
+![TripoSG Studio v1.3.0](docs/screenshot_studio.png)
 
 ---
+
+## What's New in v1.3.0
+
+- **One-Click `AI Repair Seams` (`#btn-ai-repair-seams`)** — added directly beside `Re-Bake` in the bottom `ITERATE SELECTED MODEL` section. Checks `/api/mv-status`: if optional `MV-Adapter` (Apache-2.0) is ready, it generates missing `Back`/`Left`/`Right` views, auto-switches **UV Projection** to `Seamless Blend (Smart UV)`, and immediately triggers `Re-Bake` when `raw_triposg.glb` exists (or opens the setup modal if unconfigured).
+- **Saved Custom Bone Presets (`_rig_presets.json`)** — tune any skeleton's 5 **Joint Offset** sliders and dragged 3D **Rig Guide** dots (normalized 0–1), then click **`Save Preset`** (under `Skeleton Preset` or inside the live 3D `Rig Guide` bar). Saved configs appear in a **`Saved Custom Presets`** dropdown group, persist in `<STORAGE_DIR>/_rig_presets.json`, support deleting via `×`, and resolve cleanly across `Rig Guide`, `Generate`, `Re-Rig`, batch jobs, and clip syncing.
+- **Saved Assets Folder Selector (`Folder`)** — click **`Folder`** in the `SAVED MODELS` header to choose any storage directory via the native OS folder picker (`Browse…`) or manual path input. Hot-switches live, reloads models and custom bone presets, and persists in gitignored `.triposg_studio_config.json` (overridden by `TRIPOSG_OUTPUT_DIR` when set).
+- **Fixed Inline Model Renaming** — editing the top **`Model Name`** box and pressing `Enter` or clicking outside now saves immediately via `POST /api/rename`, updates the library card live, flushes pending edits before `Re-Bake`, and HTML-escapes model names in card markup.
+- **Guided `?` Help System & Smart Inline Warnings** — added hover/focus **`?` tooltips** across controls, a topbar **`? Guide`** tabbed User Guide modal (`Quick Start`, `Seams & Textures`, `Rigging & Presets`, `Animations & Stage`, `Hardware & UniRig`), inline **`UniRig not configured`** warning + option label when `TRIPOSG_UNIRIG_CMD` is unset, and a **`Seamless Blend` side-view hint** when only Front/Back images are loaded.
+- **Expanded Tests & Polish** — added `tests/test_studio_features.py` (**34** unit tests total covering config precedence, preset persistence/corrupt fallback, and doctor capability flags), fixed `Edge Defringe ?` badge alignment, moved transient `.toast` notifications clear of toolbars and the Rig Guide HUD, and verified full Playwright E2E with `0` console/page errors.
 
 ## What's New in v1.2.3
 
@@ -81,8 +90,8 @@ Writes `rigged.glb` alongside `model.glb` without modifying the original, preser
 | `prop_root` | 1 | Single-bone props & pickups |
 | `prop` | 0 | Static skip |
 
-- **Interactive 3D Rig Guide:** live-editable joint dots (drag to override `Bone.head`/`tail`, right-click dot to reset, **`Ctrl+Z` / `Ctrl+Y` Undo/Redo**), parametric offset sliders, and **Weight Heatmap** toggle (`Weights`).
-- **Optional CUDA Worker Hook (`TRIPOSG_UNIRIG_CMD`):** select `UniRig Worker (CUDA)` in `Rig Engine` to delegate rigging to an external script receiving `--input`, `--output`, `--preset`.
+- **Interactive 3D Rig Guide:** live-editable joint dots (drag to override `Bone.head`/`tail`, right-click dot to reset, **`Ctrl+Z` / `Ctrl+Y` Undo/Redo**), parametric offset sliders, **Save Preset** for reusable **`Saved Custom Presets`**, and **Weight Heatmap** toggle (`Weights`).
+- **Optional CUDA Worker Hook (`TRIPOSG_UNIRIG_CMD`):** select `UniRig Worker (CUDA)` in `Rig Engine` to delegate rigging to an external script receiving `--input`, `--output`, `--preset` (shows an inline warning if unconfigured; use `Blender Auto (CPU)` on Intel Arc / Apple Silicon / CPU).
 
 ![Rig Guide with Live Weight Heatmap](docs/screenshot_rig_heatmap.png)
 
@@ -98,7 +107,7 @@ Exports multi-clip **`animated.glb`** (Blender slotted Actions + NLA tracks):
 - **Game Pack (`.zip`):** LOD0 / LOD1 / LOD2 + convex hull collider (`-convcolonly`) + textures + `manifest.json`.
 - **Mirror `L ↔ R`:** creates a properly mirrored Left/Right copy (renaming bones & preserving rigs/animations).
 - **Batch Queue:** sequential generation of up to 40 images with shared sidebar settings.
-- **Library Management:** inline **Rename (`✎`)** and **Delete (`×`)** via styled in-app modals, `STAGE` / `ANIM` / `RIG` badges, `+ New Model` button, and `Atlas PNG` inspector (`Albedo / Normal / Roughness / Metallic`).
+- **Library Management:** **`Folder`** assets directory selector, inline **`Model Name`** rename (`Enter` / blur) + card **Rename (`✎`)** and **Delete (`×`)** modals, `STAGE` / `ANIM` / `RIG` badges, `+ New Model` button, **`? Guide`** tabbed help modal, and `Atlas PNG` inspector (`Albedo / Normal / Roughness / Metallic`).
 
 ![Stage / Assembly Mode — FPS Dual Hands](docs/screenshot_stage.png)
 
@@ -173,7 +182,7 @@ See **[PROMPT_GUIDE.md](PROMPT_GUIDE.md)** for the **7 universal rules** and cop
 | Variable | Default | Purpose |
 |---|---|---|
 | `TRIPOSG_WEIGHTS_DIR` | `./weights` | Store the ~8 GB TripoSG weights on an SSD |
-| `TRIPOSG_OUTPUT_DIR` | `./output` | Custom output directory for generated assets |
+| `TRIPOSG_OUTPUT_DIR` | `./output` *(or `.triposg_studio_config.json`)* | Override output directory for generated assets & `_rig_presets.json` |
 | `TRIPOSG_DEVICE` | `auto` | Force `cuda`, `xpu`, `mps`, or `cpu` |
 | `TRIPOSG_DTYPE` | `auto` | Force `fp16`, `bf16`, or `fp32` |
 | `TRIPOSG_VENV_PYTHON` | `.venv` python | Use a custom Python virtualenv for server/inference |

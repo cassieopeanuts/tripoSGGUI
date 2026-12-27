@@ -71,7 +71,29 @@ export const state = {
   stageRedo: [],
   rigUndo: [],
   rigRedo: [],
+  customRigPresets: [],
+  unirigReady: false,
+  mvReady: false,
 };
+
+export function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+export function resolveRigPreset(val) {
+  const s = String(val || 'biped');
+  if (s.startsWith('custom:')) {
+    const id = s.slice(7);
+    const custom = (state.customRigPresets || []).find((p) => p.id === id) || null;
+    return { basePreset: custom?.base_preset || 'biped', custom };
+  }
+  return { basePreset: s, custom: null };
+}
 
 let toastTimer = null;
 export function toast(msg, kind = '') {

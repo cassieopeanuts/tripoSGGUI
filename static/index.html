@@ -25,7 +25,7 @@
 
     <div class="topbar-center">
       <span id="gpu-pill" class="pill pill-muted">Checking GPU...</span>
-      <button id="btn-unload-gpu" class="btn btn-gpu btn-sm" disabled title="GPU VRAM is already free (worker cold)">VRAM Free</button>
+      <button id="btn-unload-gpu" class="btn btn-gpu btn-sm" disabled title="GPU VRAM is already free (worker cold)" data-help-tip="btn-unload-gpu">VRAM Free</button>
       <span id="model-stats-pill" class="pill pill-stats">No model loaded</span>
     </div>
 
@@ -34,11 +34,12 @@
         <button type="button" id="btn-mode-create" class="seg-btn active" title="Single-model Generate, Bake, Rig &amp; Animate">Create</button>
         <button type="button" id="btn-mode-stage" class="seg-btn" title="Stage / Assembly Mode: combine multiple models, hands &amp; props">Stage</button>
       </div>
-      <button id="btn-batch-modal" class="btn btn-ghost" title="Sequential batch generation queue">Batch</button>
+      <button id="btn-batch-modal" class="btn btn-ghost" data-help-tip="btn-batch">Batch</button>
       <button id="btn-view-atlas" class="btn btn-ghost" disabled title="Inspect texture atlas">Atlas PNG</button>
-      <button id="btn-export-pack" class="btn btn-ghost" disabled title="Export LOD0/1/2 + convex collider + textures (.zip)">Export Pack</button>
+      <button id="btn-export-pack" class="btn btn-ghost" disabled data-help-tip="btn-export-pack">Export Pack</button>
       <button id="btn-download-glb" class="btn btn-ghost" disabled>Download GLB</button>
       <button id="btn-open-folder" class="btn btn-ghost" disabled>Open Folder</button>
+      <button id="btn-guide" class="btn btn-ghost btn-guide-top" title="Open TripoSG Studio Beginner's Guide">? Guide</button>
     </div>
   </header>
 
@@ -59,18 +60,18 @@
       <div id="single-edit-form" class="sidebar-group">
       <section class="panel">
         <div class="panel-head" style="margin-bottom:2px;">
-          <label class="field-label" for="model-name" style="margin:0;">Model Name</label>
+          <label class="field-label" for="model-name" style="margin:0;">Model Name <span class="help-q" tabindex="0" data-help-tip="model-name">?</span></label>
           <button type="button" id="btn-new-model" class="mini-btn btn-new-mini" title="Clear selection and start a brand-new model">+ New</button>
         </div>
-        <input id="model-name" class="text-input" type="text" placeholder="e.g. Crypt Ghoul" />
+        <input id="model-name" class="text-input" type="text" placeholder="e.g. Crypt Ghoul (Enter renames saved)" />
       </section>
 
       <section class="panel" id="concept-views-panel">
         <div class="panel-head">
           <span>Concept Views</span>
           <div style="display:flex;gap:4px;">
-            <button type="button" id="btn-mv-views" class="mini-btn" title="Generate consistent side/back views via optional MV-Adapter (Apache-2.0)">AI Views</button>
-            <button type="button" id="btn-mask-preview" class="mini-btn" title="Live cutout mask preview before baking">Mask Preview</button>
+            <button type="button" id="btn-mv-views" class="mini-btn" data-help-tip="btn-mv-views">AI Views</button>
+            <button type="button" id="btn-mask-preview" class="mini-btn" data-help-tip="btn-mask-preview">Mask Preview</button>
           </div>
         </div>
         <div class="drop-grid">
@@ -254,7 +255,7 @@
 
         <div class="two-col">
           <div>
-            <label class="field-label" for="uv-mode">UV Projection</label>
+            <label class="field-label" for="uv-mode">UV Projection <span class="help-q" tabindex="0" data-help-tip="uv-mode">?</span></label>
             <select id="uv-mode" class="select-input">
               <option value="front_back">Front / Back</option>
               <option value="quad">4-View (F/B/L/R)</option>
@@ -263,7 +264,7 @@
             </select>
           </div>
           <div>
-            <label class="field-label" for="pivot-mode">Pivot Origin</label>
+            <label class="field-label" for="pivot-mode">Pivot Origin <span class="help-q" tabindex="0" data-help-tip="pivot-mode">?</span></label>
             <select id="pivot-mode" class="select-input">
               <option value="bottom" selected>Floor (Bottom)</option>
               <option value="center">Center (BBox)</option>
@@ -272,6 +273,7 @@
             </select>
           </div>
         </div>
+        <div id="blend-views-warn" class="inline-warn hidden">Only Front/Back loaded — add <strong>LEFT/RIGHT</strong> or click <strong>AI Repair Seams</strong> below for sharp 360° sides.</div>
 
         <div class="two-col">
           <div>
@@ -295,7 +297,7 @@
 
         <div class="two-col">
           <div>
-            <label class="field-label" for="mesh-repair">Mesh Repair</label>
+            <label class="field-label" for="mesh-repair">Mesh Repair <span class="help-q" tabindex="0" data-help-tip="mesh-repair">?</span></label>
             <select id="mesh-repair" class="select-input">
               <option value="auto" selected>Auto (Watertight)</option>
               <option value="solid">Solidify (Walls / Roofs)</option>
@@ -304,7 +306,7 @@
             </select>
           </div>
           <div>
-            <label class="field-label" for="hole-fill">Hole / Edge Fill</label>
+            <label class="field-label" for="hole-fill">Hole / Edge Fill <span class="help-q" tabindex="0" data-help-tip="hole-fill">?</span></label>
             <select id="hole-fill" class="select-input">
               <option value="voronoi" selected>Voronoi Bleed</option>
               <option value="inpaint">Inpaint (Telea)</option>
@@ -313,7 +315,7 @@
         </div>
 
         <div class="lp-row">
-          <label for="mask-erode-px">Edge Defringe <span id="mask-erode-val">1 px</span></label>
+          <label for="mask-erode-px"><span>Edge Defringe <span class="help-q" tabindex="0" data-help-tip="mask-erode-px">?</span></span> <span id="mask-erode-val">1 px</span></label>
           <input id="mask-erode-px" type="range" min="0" max="3" step="1" value="1" />
         </div>
 
@@ -361,7 +363,7 @@
           </label>
           <div class="two-col">
             <div>
-              <label class="field-label" for="rig-preset">Skeleton Preset</label>
+              <label class="field-label" for="rig-preset">Skeleton Preset <span class="help-q" tabindex="0" data-help-tip="rig-preset">?</span></label>
               <select id="rig-preset" class="select-input">
                 <option value="biped" selected>Biped / Humanoid (21b)</option>
                 <option value="creature_tail">Humanoid + Tail (25b)</option>
@@ -377,10 +379,15 @@
                 <option value="prop_hinge">Prop: Hinge / Lid (2b)</option>
                 <option value="prop_root">Prop: Single Root (1b)</option>
                 <option value="prop">Static / None</option>
+                <optgroup id="custom-rig-presets-group" label="Saved Custom Presets" class="hidden"></optgroup>
               </select>
+              <div class="rig-preset-actions">
+                <button type="button" id="btn-rig-preset-save" class="mini-btn" style="flex:1;" data-help-tip="btn-rig-preset-save">Save Preset</button>
+                <button type="button" id="btn-rig-preset-del" class="mini-btn hidden" title="Delete selected custom bone preset">×</button>
+              </div>
             </div>
             <div>
-              <label class="field-label" for="rig-mode">Rig Engine</label>
+              <label class="field-label" for="rig-mode">Rig Engine <span class="help-q" tabindex="0" data-help-tip="rig-mode">?</span></label>
               <select id="rig-mode" class="select-input">
                 <option value="blender_auto" selected>Blender Auto (CPU)</option>
                 <option value="unirig_worker">UniRig Worker (CUDA)</option>
@@ -388,6 +395,7 @@
               </select>
             </div>
           </div>
+          <div id="unirig-warn" class="inline-warn hidden"><strong>UniRig not configured</strong> (<code>TRIPOSG_UNIRIG_CMD</code> unset). Switch to <strong>Blender Auto (CPU)</strong> on Intel Arc / macOS / CPU.</div>
           <label class="check-row">
             <input id="opt-rig-normalize" type="checkbox" checked />
             <span>Normalize before rigging <em>(ground Y=0 &amp; weld)</em></span>
@@ -480,11 +488,14 @@
         <button id="btn-generate" class="btn btn-primary">Generate → Rig → Animate</button>
         <div class="cta-section-label">Iterate Selected Model (~4s)</div>
         <div class="two-col">
-          <button id="btn-rebake" class="btn btn-secondary" disabled>Re-Bake</button>
-          <button id="btn-mirror" class="btn btn-secondary" disabled title="Create mirrored Left/Right copy">Mirror L↔R</button>
+          <button id="btn-rebake" class="btn btn-secondary" disabled data-help-tip="btn-rebake">Re-Bake</button>
+          <button id="btn-ai-repair-seams" class="btn btn-secondary btn-ai-seams" disabled data-help-tip="btn-ai-repair-seams">AI Repair Seams</button>
         </div>
-        <button id="btn-rig" class="btn btn-secondary" disabled>Apply Auto-Rig</button>
-        <button id="btn-animate" class="btn btn-secondary" disabled>Bake Animations</button>
+        <div class="two-col">
+          <button id="btn-mirror" class="btn btn-secondary" disabled data-help-tip="btn-mirror">Mirror L↔R</button>
+          <button id="btn-rig" class="btn btn-secondary" disabled data-help-tip="btn-rig">Apply Auto-Rig</button>
+        </div>
+        <button id="btn-animate" class="btn btn-secondary" disabled data-help-tip="btn-animate">Bake Animations</button>
       </div>
       </div>
       </div>
@@ -721,6 +732,7 @@
           <button type="button" class="tb-btn active" id="btn-rgh-weights" title="Show vertex weight heatmap when hovering a joint dot">Weights</button>
           <button type="button" class="tb-btn" id="btn-rgh-undo" title="Undo joint edit (Ctrl+Z)" disabled>↩</button>
           <button type="button" class="tb-btn" id="btn-rgh-redo" title="Redo joint edit (Ctrl+Y)" disabled>↪</button>
+          <button type="button" class="tb-btn" id="btn-rgh-save-preset" data-help-tip="btn-rig-preset-save">Save Preset</button>
           <button type="button" class="tb-btn" id="btn-rgh-reset" title="Reset all manually dragged joint points">Reset Points</button>
           <button type="button" class="tb-btn btn-rgh-apply" id="btn-rgh-apply" title="Re-rig mesh using your current joint positions">Apply &amp; Re-Rig</button>
           <button type="button" class="tb-btn btn-rgh-apply-anim" id="btn-rgh-apply-anim" title="Re-rig and re-bake animations with your current joint positions">Rig &amp; Re-Animate</button>
@@ -749,7 +761,8 @@
       <section class="library-strip" id="library-strip">
         <div class="library-head">
           <span>Saved Models <em id="library-mode-hint" class="lib-mode-hint">Click to inspect</em></span>
-          <div style="display:flex;align-items:center;gap:8px;">
+          <div style="display:flex;align-items:center;gap:6px;">
+            <button type="button" id="btn-storage-dir" class="mini-btn btn-folder-mini" data-help-tip="btn-storage-dir">Folder</button>
             <button type="button" id="btn-lib-new" class="mini-btn btn-new-mini" title="Start a new model generation">+ New Model</button>
             <span id="library-count" class="hint">0 models</span>
           </div>
@@ -903,6 +916,58 @@
           </div>
           <button type="button" id="btn-mv-run" class="btn btn-primary btn-sm" style="padding:7px 14px;">Generate Side / Back Views</button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal hidden" id="storage-modal">
+    <div class="modal-card modal-card-sm">
+      <div class="modal-head">
+        <span>Saved Assets Folder</span>
+        <button type="button" id="btn-close-storage" class="mini-btn">×</button>
+      </div>
+      <div class="modal-body" style="display:flex;flex-direction:column;align-items:stretch;gap:10px;">
+        <div style="font-size:11.5px;color:var(--muted);line-height:1.4;">Models, rigs, animations &amp; saved bone presets live in this folder.</div>
+        <div style="display:flex;gap:6px;">
+          <input id="storage-path-input" class="text-input" type="text" placeholder="Path to saved assets folder..." style="flex:1;" />
+          <button type="button" id="btn-storage-browse" class="btn btn-secondary btn-sm" style="width:auto;padding:6px 10px;">Browse…</button>
+        </div>
+        <div id="storage-env-note" class="inline-warn hidden">Started with <code>TRIPOSG_OUTPUT_DIR</code> env override; switching saves your choice for next normal launch too.</div>
+        <div style="display:flex;gap:8px;justify-content:flex-end;">
+          <button type="button" id="btn-storage-cancel" class="btn btn-ghost btn-sm">Cancel</button>
+          <button type="button" id="btn-storage-save" class="btn btn-primary btn-sm" style="width:auto;padding:6px 14px;">Use Folder</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal hidden" id="rig-preset-modal">
+    <div class="modal-card modal-card-sm">
+      <div class="modal-head">
+        <span>Save Custom Bone Preset</span>
+        <button type="button" id="btn-close-rp" class="mini-btn">×</button>
+      </div>
+      <div class="modal-body" style="display:flex;flex-direction:column;align-items:stretch;gap:10px;">
+        <div style="font-size:11.5px;color:var(--muted);line-height:1.4;">Saves current skeleton type, all 5 Joint Offset sliders &amp; dragged Rig Guide dots (normalized 0–1) into the dropdown.</div>
+        <input id="rig-preset-name-input" class="text-input" type="text" maxlength="60" placeholder="e.g. Chibi Cat 25b" />
+        <div id="rp-summary" class="hint" style="font-family:var(--mono);font-size:10.5px;"></div>
+        <div style="display:flex;gap:8px;justify-content:flex-end;">
+          <button type="button" id="btn-rp-cancel" class="btn btn-ghost btn-sm">Cancel</button>
+          <button type="button" id="btn-rp-save" class="btn btn-primary btn-sm" style="width:auto;padding:6px 14px;">Save Preset</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal hidden" id="guide-modal">
+    <div class="modal-card modal-card-lg">
+      <div class="modal-head">
+        <span>TripoSG Studio — User Guide</span>
+        <button type="button" id="btn-close-guide" class="mini-btn">×</button>
+      </div>
+      <div class="modal-body" style="display:flex;flex-direction:column;align-items:stretch;gap:10px;">
+        <div id="guide-tabs" class="seg-group" style="flex-wrap:wrap;"></div>
+        <div id="guide-content" class="guide-content"></div>
       </div>
     </div>
   </div>

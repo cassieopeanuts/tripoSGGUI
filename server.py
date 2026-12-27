@@ -44,7 +44,42 @@ if hasattr(sys.stderr, "reconfigure"):
 
 HERE = Path(__file__).resolve().parent
 STATIC_DIR = HERE / "static"
-STORAGE_DIR = Path(os.environ.get("TRIPOSG_OUTPUT_DIR") or (HERE / "output")).resolve()
+STUDIO_CONFIG_PATH = HERE / ".triposg_studio_config.json"
+
+
+def _load_studio_config() -> Dict[str, Any]:
+    if STUDIO_CONFIG_PATH.is_file():
+        try:
+            d = json.loads(STUDIO_CONFIG_PATH.read_text(encoding="utf-8"))
+            if isinstance(d, dict):
+                return d
+        except Exception:
+            pass
+    return {}
+
+
+def _save_studio_config(cfg: Dict[str, Any]) -> None:
+    try:
+        STUDIO_CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _resolve_initial_storage_dir() -> Path:
+    env_out = os.environ.get("TRIPOSG_OUTPUT_DIR", "").strip()
+    if env_out:
+        return Path(env_out).expanduser().resolve()
+    cfg = _load_studio_config()
+    cfg_out = str(cfg.get("output_dir") or "").strip()
+    if cfg_out:
+        try:
+            return Path(cfg_out).expanduser().resolve()
+        except Exception:
+            pass
+    return (HERE / "output").resolve()
+
+
+STORAGE_DIR = _resolve_initial_storage_dir()
 WORKER_PY = HERE / "worker.py"
 REQ_DEVICE = os.environ.get("TRIPOSG_DEVICE", "auto").strip().lower() or "auto"
 REQ_DTYPE = os.environ.get("TRIPOSG_DTYPE", "auto").strip().lower() or "auto"
@@ -555,9 +590,32 @@ def _get_doctor(force: bool = False) -> Dict[str, Any]:
         data["ready"] = (proc.returncode == 0)
     except Exception as e:
         data = {"ready": False, "error": str(e)}
+    data["unirig_ready"] = bool(os.environ.get("TRIPOSG_UNIRIG_CMD", "").strip())
+    data["mv_ready"] = bool(get_mv_status().get("ready", False))
     with DOCTOR_LOCK:
         DOCTOR_CACHE = data
     return data
+
+
+def _rig_presets_path() -> Path:
+    return STORAGE_DIR / "_rig_presets.json"
+
+
+def _load_rig_presets() -> List[Dict[str, Any]]:
+    p = _rig_presets_path()
+    if p.is_file():
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                return [x for x in raw if isinstance(x, dict) and x.get("id") and x.get("name")]
+        except Exception:
+            pass
+    return []
+
+
+def _save_rig_presets(presets: List[Dict[str, Any]]) -> None:
+    STORAGE_DIR.mkdir(parents=True, exist_ok=True)
+    _rig_presets_path().write_text(json.dumps(presets, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def _save_meta(folder: Path, name: str, mode: str, params: Dict[str, Any]) -> None:
@@ -1175,6 +1233,19 @@ class StudioHandler(BaseHTTPRequestHandler):
             self._send_json(get_mv_status())
             return
 
+        if path == "/api/storage":
+            self._send_json({
+                "path": str(STORAGE_DIR),
+                "default_path": str((HERE / "output").resolve()),
+                "env_override": bool(os.environ.get("TRIPOSG_OUTPUT_DIR", "").strip()),
+                "model_count": len(_list_models()),
+            })
+            return
+
+        if path == "/api/rig-presets":
+            self._send_json({"presets": _load_rig_presets()})
+            return
+
         if path == "/api/batch":
             with BATCH_LOCK:
                 self._send_json(dict(BATCH_STATE))
@@ -1218,6 +1289,7 @@ class StudioHandler(BaseHTTPRequestHandler):
         self._send_json({"error": "Not found"}, 404)
 
     def do_POST(self) -> None:
+        global STORAGE_DIR
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
@@ -2058,6 +2130,100 @@ class StudioHandler(BaseHTTPRequestHandler):
                 return
             _open_folder_cross_os(resolved[0])
             self._send_json({"ok": True, "path": str(resolved[0])})
+            return
+
+        if path == "/api/storage":
+            if _is_job_running():
+                self._send_json({"ok": False, "error": "Wait for the active job to finish before changing the assets folder."}, 409)
+                return
+            raw_path = str(body.get("path") or "").strip()
+            if not raw_path:
+                self._send_json({"ok": False, "error": "Folder path cannot be empty."}, 400)
+                return
+            try:
+                new_dir = Path(raw_path).expanduser().resolve()
+                new_dir.mkdir(parents=True, exist_ok=True)
+            except Exception as e:
+                self._send_json({"ok": False, "error": f"Cannot use folder: {e}"}, 400)
+                return
+            STORAGE_DIR = new_dir
+            cfg = _load_studio_config()
+            cfg["output_dir"] = str(STORAGE_DIR)
+            _save_studio_config(cfg)
+            models = _list_models()
+            self._send_json({"ok": True, "path": str(STORAGE_DIR), "models": models, "model_count": len(models), "rig_presets": _load_rig_presets()})
+            return
+
+        if path == "/api/storage/browse":
+            try:
+                init_dir = str(STORAGE_DIR)
+                code = (
+                    "import tkinter as tk; from tkinter import filedialog; "
+                    "r = tk.Tk(); r.withdraw(); r.attributes('-topmost', True); "
+                    f"p = filedialog.askdirectory(title='Select TripoSG Studio Saved Assets Folder', initialdir={init_dir!r}); "
+                    "print(p or ''); r.destroy()"
+                )
+                proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+                if proc.returncode != 0:
+                    self._send_json({"ok": False, "error": "Folder dialog unavailable — type or paste the path manually."}, 500)
+                    return
+                chosen = (proc.stdout or "").strip()
+                if not chosen:
+                    self._send_json({"ok": True, "canceled": True, "path": ""})
+                    return
+                self._send_json({"ok": True, "canceled": False, "path": str(Path(chosen).resolve())})
+            except Exception as e:
+                self._send_json({"ok": False, "error": f"Browse failed: {e}"}, 500)
+            return
+
+        if path == "/api/rig-presets":
+            name = str(body.get("name") or "").strip()[:60]
+            base_preset = str(body.get("base_preset") or "biped").strip().lower()
+            if not name:
+                self._send_json({"ok": False, "error": "Preset name cannot be empty."}, 400)
+                return
+            if base_preset not in RIG_PRESETS:
+                self._send_json({"ok": False, "error": f"Invalid base skeleton preset: {base_preset}"}, 400)
+                return
+            offsets = body.get("offsets") if isinstance(body.get("offsets"), dict) else {}
+            joint_overrides = body.get("joint_overrides") if isinstance(body.get("joint_overrides"), dict) else {}
+            pid = _slugify(name) or f"preset_{int(time.time())}"
+            presets = _load_rig_presets()
+            entry = {
+                "id": pid,
+                "name": name,
+                "base_preset": base_preset,
+                "offsets": {
+                    "hip_offset": round(float(offsets.get("hip_offset", 0.0)), 4),
+                    "shoulder_offset": round(float(offsets.get("shoulder_offset", 0.0)), 4),
+                    "shoulder_scale": round(float(offsets.get("shoulder_scale", 1.0)), 4),
+                    "leg_scale": round(float(offsets.get("leg_scale", 1.0)), 4),
+                    "tail_pitch": round(float(offsets.get("tail_pitch", 0.0)), 4),
+                },
+                "joint_overrides": joint_overrides,
+                "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            }
+            replaced = False
+            for i, existing in enumerate(presets):
+                if existing.get("id") == pid:
+                    presets[i] = entry
+                    replaced = True
+                    break
+            if not replaced:
+                presets.append(entry)
+            _save_rig_presets(presets)
+            self._send_json({"ok": True, "preset": entry, "presets": presets})
+            return
+
+        if path == "/api/rig-presets/delete":
+            pid = str(body.get("id") or "").strip()
+            presets = _load_rig_presets()
+            kept = [x for x in presets if x.get("id") != pid]
+            if len(kept) == len(presets):
+                self._send_json({"ok": False, "error": "Preset not found."}, 404)
+                return
+            _save_rig_presets(kept)
+            self._send_json({"ok": True, "presets": kept})
             return
 
         if path == "/api/rename":

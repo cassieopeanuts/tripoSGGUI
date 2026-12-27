@@ -966,7 +966,7 @@ input[type="range"] { width: 100%; accent-color: var(--amber); cursor: pointer; 
 
 .toast {
   position: fixed;
-  bottom: 170px; left: 50%;
+  top: 108px; left: 50%;
   transform: translateX(-50%);
   background: rgba(20, 26, 39, 0.96);
   border: 1px solid var(--border-hi);
@@ -1023,6 +1023,125 @@ input[type="range"] { width: 100%; accent-color: var(--amber); cursor: pointer; 
   font-weight: 600;
 }
 .btn-rgh-apply-anim:hover { background: rgba(245, 158, 11, 0.3); }
+
+/* Guided Help (?) Tooltips, Inline Warnings & Guide Modal */
+.help-q {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  margin-left: 4px;
+  border-radius: 50%;
+  border: 1px solid var(--border-hi);
+  background: rgba(26, 33, 48, 0.9);
+  color: var(--muted);
+  font-size: 9.5px;
+  font-weight: 800;
+  line-height: 1;
+  cursor: help;
+  vertical-align: middle;
+  transition: border-color 0.12s, color 0.12s, background 0.12s;
+}
+.help-q:hover, .help-q:focus {
+  border-color: var(--amber);
+  color: var(--amber-hi);
+  background: rgba(245, 158, 11, 0.16);
+  outline: none;
+}
+.help-tooltip {
+  position: fixed;
+  z-index: 200;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid rgba(245, 158, 11, 0.55);
+  background: rgba(13, 16, 25, 0.97);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+  backdrop-filter: blur(10px);
+  pointer-events: none;
+  max-width: 280px;
+}
+.ht-title {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--amber-hi);
+  margin-bottom: 3px;
+}
+.ht-text {
+  font-size: 11px;
+  line-height: 1.45;
+  color: #d6deee;
+}
+.inline-warn {
+  margin-top: 4px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.1);
+  color: #fde68a;
+  font-size: 10.5px;
+  line-height: 1.38;
+}
+.btn-ai-seams {
+  border-color: rgba(56, 189, 248, 0.5);
+  background: rgba(56, 189, 248, 0.12);
+  color: #bae6fd;
+}
+.btn-ai-seams:hover:not(:disabled) {
+  border-color: #38bdf8;
+  background: rgba(56, 189, 248, 0.22);
+}
+.btn-guide-top {
+  border-color: rgba(245, 158, 11, 0.45);
+  color: var(--amber-hi);
+}
+.btn-folder-mini {
+  font-weight: 600;
+  padding: 2px 8px;
+  font-size: 10.5px;
+  line-height: 1.25;
+}
+.rig-preset-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 4px;
+}
+.modal-card-lg {
+  width: min(680px, 94vw);
+  max-height: 86vh;
+  display: flex;
+  flex-direction: column;
+}
+.guide-content {
+  width: 100%;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: #d6deee;
+  max-height: 58vh;
+  overflow-y: auto;
+  text-align: left;
+  padding: 2px 4px;
+}
+.guide-content h3 {
+  font-size: 13px;
+  color: var(--amber-hi);
+  margin: 10px 0 5px;
+}
+.guide-content h3:first-child { margin-top: 0; }
+.guide-content ul, .guide-content ol {
+  margin: 4px 0 10px;
+  padding-left: 18px;
+}
+.guide-content li { margin-bottom: 5px; }
+.guide-content code {
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: #1a2130;
+  color: #93c5fd;
+}
 
 /* Stage / Assembly Mode */
 #stage-inspector { gap: 5px; padding: 8px 10px; }

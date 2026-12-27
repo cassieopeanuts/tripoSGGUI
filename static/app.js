@@ -1,11 +1,14 @@
 import * as THREE from 'three';
-import { $, state, toast, fmtBytes, updateUndoButtons, urlToDataUrl } from './state.js';
+import { $, state, toast, fmtBytes, updateUndoButtons, urlToDataUrl, escapeHtml, resolveRigPreset } from './state.js';
 import {
   apiDoctor, apiListModels, apiJobStatus, apiBatchStatus,
   apiGenerate, apiRebake, apiRig, apiAnimate, apiMaskPreview,
   apiMirror, apiExportPack, apiBatchStart, apiCancelJob,
   apiUnloadGpu, apiOpenFolder, apiRenameModel, apiDeleteModel,
+  apiGetStorage, apiSetStorage, apiBrowseStorage,
+  apiListRigPresets, apiSaveRigPreset, apiDeleteRigPreset,
 } from './api.js';
+import { attachHelpBadges, initGuideModal } from './help.js';
 import {
   canvas, renderer, scene, camera, controls,
   LIGHT_PRESETS, pointLight, modelGroup, loader,
@@ -393,6 +396,7 @@ function setSlotPreview(slot, dataOrUrl, metaText = '') {
     empty.classList.remove('hidden');
     clr.classList.add('hidden');
     meta.classList.add('hidden');
+    updateBlendViewsWarn();
     return;
   }
   img.src = dataOrUrl;
@@ -405,6 +409,28 @@ function setSlotPreview(slot, dataOrUrl, metaText = '') {
   } else {
     meta.classList.add('hidden');
   }
+  updateBlendViewsWarn();
+}
+
+function activeBaseRigPreset() {
+  return resolveRigPreset($('rig-preset')?.value || 'biped').basePreset;
+}
+
+function updateBlendViewsWarn() {
+  const el = $('blend-views-warn');
+  if (!el) return;
+  const uvMode = $('uv-mode')?.value || 'blend';
+  const show = uvMode === 'blend' && _slotHasImage('front') && !_slotHasImage('left') && !_slotHasImage('right');
+  el.classList.toggle('hidden', !show);
+}
+
+function updateUnirigWarn() {
+  const sel = $('rig-mode');
+  const opt = sel?.querySelector('option[value="unirig_worker"]');
+  if (opt) opt.textContent = state.unirigReady ? 'UniRig Worker (CUDA)' : 'UniRig Worker (CUDA — not configured)';
+  const el = $('unirig-warn');
+  if (!el) return;
+  el.classList.toggle('hidden', !(sel?.value === 'unirig_worker' && !state.unirigReady));
 }
 
 function readImageFile(file, slot) {
@@ -570,20 +596,21 @@ function syncRigDefaultsForMode(uiMode) {
   const rp = $('rig-preset');
   const rigChk = $('opt-chain-rig');
   const animChk = $('opt-chain-anim');
+  const hideCustomDel = () => $('btn-rig-preset-del')?.classList.add('hidden');
   if (uiMode === 'creature') {
-    if (rp && (rp.value.startsWith('prop') || rp.value.startsWith('hand_') || rp.value === 'head_bust')) rp.value = 'biped';
+    if (rp && (rp.value.startsWith('prop') || rp.value.startsWith('hand_') || rp.value === 'head_bust')) { rp.value = 'biped'; hideCustomDel(); }
     if (rigChk) rigChk.checked = true;
     if (animChk) animChk.checked = true;
   } else if (uiMode === 'prop' || uiMode === 'modular') {
-    if (rp) rp.value = 'prop';
+    if (rp) { rp.value = 'prop'; hideCustomDel(); }
     if (rigChk) rigChk.checked = false;
     if (animChk) animChk.checked = false;
   } else if (uiMode === 'hand') {
-    if (rp) rp.value = 'hand_right';
+    if (rp) { rp.value = 'hand_right'; hideCustomDel(); }
     if (rigChk) rigChk.checked = true;
     if (animChk) animChk.checked = true;
   } else if (uiMode === 'head') {
-    if (rp) rp.value = 'head_bust';
+    if (rp) { rp.value = 'head_bust'; hideCustomDel(); }
     if (rigChk) rigChk.checked = true;
     if (animChk) animChk.checked = true;
   } else {
@@ -658,7 +685,7 @@ function setTargetFaces(v) {
 function updatePipelineCta() {
   const rigChk = $('opt-chain-rig');
   const animChk = $('opt-chain-anim');
-  const rigPreset = $('rig-preset')?.value || 'biped';
+  const rigPreset = activeBaseRigPreset();
   const rigMode = $('rig-mode')?.value || 'blender_auto';
   const canRig = state.preset !== 'raw' && rigPreset !== 'prop' && rigMode !== 'none';
   if (rigChk) rigChk.disabled = state.preset === 'raw' || rigPreset === 'prop' || rigMode === 'none';
@@ -791,7 +818,10 @@ function populateFormFromModel(m) {
   state.jointOverrides = (m.rig?.joint_overrides && typeof m.rig.joint_overrides === 'object')
     ? JSON.parse(JSON.stringify(m.rig.joint_overrides))
     : {};
-  syncClipsForPreset($('rig-preset').value, false);
+  syncClipsForPreset(activeBaseRigPreset(), false);
+  $('btn-rig-preset-del')?.classList.add('hidden');
+  updateBlendViewsWarn();
+  updateUnirigWarn();
   applyPreset(inferredMode, false);
 }
 
@@ -820,6 +850,7 @@ function updateTopbarForModel(m) {
     $('btn-download-glb').disabled = true;
     $('btn-open-folder').disabled = true;
     $('btn-rebake').disabled = true;
+    if ($('btn-ai-repair-seams')) $('btn-ai-repair-seams').disabled = true;
     if ($('btn-mirror')) $('btn-mirror').disabled = true;
     $('btn-rig').disabled = true;
     $('btn-animate').disabled = true;
@@ -841,6 +872,7 @@ function updateTopbarForModel(m) {
   $('btn-download-glb').disabled = !(m.has_baked || m.has_rigged || m.has_animated || m.has_raw);
   $('btn-open-folder').disabled = false;
   $('btn-rebake').disabled = isStage || state.jobRunning || !m.has_raw;
+  if ($('btn-ai-repair-seams')) $('btn-ai-repair-seams').disabled = isStage || state.jobRunning || !(m.has_front || m.has_raw);
   if ($('btn-mirror')) $('btn-mirror').disabled = isStage || state.jobRunning || !(m.has_baked || m.has_raw);
   $('btn-rig').disabled = isStage || state.jobRunning || !(m.has_baked || m.has_raw);
   $('btn-animate').disabled = isStage || state.jobRunning || !m.has_rigged;
@@ -969,7 +1001,8 @@ function renderLibrary() {
   for (const m of state.models) {
     const card = document.createElement('div');
     card.className = 'model-card' + (state.selectedModel?.id === m.id ? ' selected' : '');
-    const thumb = m.urls.front ? `<img src="${m.urls.front}" alt="${m.name}" />` : `<div style="height:68px;background:#121622"></div>`;
+    const safeName = escapeHtml(m.name);
+    const thumb = m.urls.front ? `<img src="${m.urls.front}" alt="${safeName}" />` : `<div style="height:68px;background:#121622"></div>`;
     const renameBtn = m.builtin ? '' : `<button type="button" class="card-rename" title="Rename model">✎</button>`;
     const delBtn = m.builtin ? '' : `<button type="button" class="card-del" title="Delete model">×</button>`;
     const badge = m.mode === 'stage'
@@ -990,7 +1023,7 @@ function renderLibrary() {
       ${renameBtn}
       ${delBtn}
       <div class="card-body">
-        <div class="card-name">${m.name}</div>
+        <div class="card-name">${safeName}</div>
         <div class="card-sub">${subText}</div>
       </div>
     `;
@@ -1053,6 +1086,9 @@ async function refreshDoctor() {
     const pill = $('gpu-pill');
     const sub = $('brand-sub');
     state.workerWarm = !!d.worker_warm;
+    state.unirigReady = !!d.unirig_ready;
+    state.mvReady = !!d.mv_ready;
+    updateUnirigWarn();
     const dev = d.active_device || '';
     if (d.ready && dev === 'cuda' && d.cuda_available) {
       const shortName = (d.cuda_device || (d.is_rocm ? 'AMD ROCm GPU' : 'NVIDIA CUDA GPU')).replace(/\s+/g, ' ').trim();
@@ -1129,6 +1165,7 @@ function setBusy(busy) {
   const isStage = state.selectedModel?.mode === 'stage';
   $('btn-generate').disabled = busy || (isStage && !state.frontDataUrl);
   $('btn-rebake').disabled = busy || isStage || !state.selectedModel?.has_raw;
+  if ($('btn-ai-repair-seams')) $('btn-ai-repair-seams').disabled = busy || isStage || !(state.selectedModel?.has_front || state.selectedModel?.has_raw);
   if ($('btn-mirror')) $('btn-mirror').disabled = busy || isStage || !(state.selectedModel?.has_baked || state.selectedModel?.has_raw);
   $('btn-rig').disabled = busy || isStage || !(state.selectedModel?.has_baked || state.selectedModel?.has_raw);
   $('btn-animate').disabled = busy || isStage || !state.selectedModel?.has_rigged;
@@ -1257,7 +1294,7 @@ async function handleGenerate() {
   }
   const rigChk = $('opt-chain-rig');
   const animChk = $('opt-chain-anim');
-  const rigPreset = $('rig-preset').value;
+  const rigPreset = activeBaseRigPreset();
   const rigMode = $('rig-mode').value;
   const autoRig = !!(rigChk && !rigChk.disabled && rigChk.checked && rigPreset !== 'prop' && rigMode !== 'none');
   const autoAnimate = !!(animChk && !animChk.disabled && animChk.checked && autoRig);
@@ -1305,6 +1342,10 @@ async function handleGenerate() {
 
 async function handleRebake() {
   if (!state.selectedModel?.has_raw) return;
+  const pendingName = ($('model-name')?.value || '').trim();
+  if (pendingName && !state.selectedModel.builtin && pendingName !== state.selectedModel.name) {
+    await renameSelectedModel(pendingName);
+  }
   const payload = {
     ...getFormParams(),
     model_id: state.selectedModel.id,
@@ -1342,7 +1383,7 @@ async function handleRig(autoAnimate = false) {
   const clips = Array.from(document.querySelectorAll('#anim-clips-grid input:checked')).map((el) => el.value);
   const payload = {
     model_id: state.selectedModel.id,
-    preset: $('rig-preset').value,
+    preset: activeBaseRigPreset(),
     rig_mode: $('rig-mode').value,
     normalize: $('opt-rig-normalize').checked,
     front_axis: $('front-axis').value,
@@ -1464,13 +1505,23 @@ $('btn-rig-guide')?.addEventListener('click', () => {
   setRigGuideVisible(!state.showRigGuide);
 });
 
+$('uv-mode')?.addEventListener('change', updateBlendViewsWarn);
 $('rig-preset')?.addEventListener('change', () => {
+  const { basePreset, custom } = resolveRigPreset($('rig-preset').value);
+  if (custom) {
+    applyCustomRigPreset(custom);
+    return;
+  }
+  $('btn-rig-preset-del')?.classList.add('hidden');
   state.jointOverrides = {};
-  syncClipsForPreset($('rig-preset').value, true);
+  syncClipsForPreset(basePreset, true);
   updatePipelineCta();
   if (state.showRigGuide && state.meshVerts?.length) updateRigGuide();
 });
-$('rig-mode')?.addEventListener('change', updatePipelineCta);
+$('rig-mode')?.addEventListener('change', () => {
+  updatePipelineCta();
+  updateUnirigWarn();
+});
 $('opt-chain-rig')?.addEventListener('change', updatePipelineCta);
 $('opt-chain-anim')?.addEventListener('change', updatePipelineCta);
 $('anim-clips-grid')?.addEventListener('change', updatePipelineCta);
@@ -1706,7 +1757,7 @@ $('btn-batch-clear')?.addEventListener('click', () => { state.batchItems = []; r
 $('btn-batch-run')?.addEventListener('click', async () => {
   if (!state.batchItems.length) return;
   const rigChk = $('opt-chain-rig'), animChk = $('opt-chain-anim');
-  const rigPreset = $('rig-preset').value, rigMode = $('rig-mode').value;
+  const rigPreset = activeBaseRigPreset(), rigMode = $('rig-mode').value;
   const autoRig = !!(rigChk && !rigChk.disabled && rigChk.checked && rigPreset !== 'prop' && rigMode !== 'none');
   const autoAnimate = !!(animChk && !animChk.disabled && animChk.checked && autoRig);
   const clips = Array.from(document.querySelectorAll('#anim-clips-grid input:checked')).map((el) => el.value);
@@ -1770,6 +1821,39 @@ $('btn-new-model')?.addEventListener('click', () => startNewModel(true));
 $('btn-stage-banner-new')?.addEventListener('click', () => startNewModel(true));
 $('btn-lib-new')?.addEventListener('click', () => startNewModel(true));
 
+async function renameSelectedModel(rawName) {
+  const m = state.selectedModel;
+  if (!m || m.builtin || m.mode === 'stage') return false;
+  const nextName = String(rawName || '').trim();
+  if (!nextName || nextName === m.name) return false;
+  const res = await apiRenameModel(m.id, nextName);
+  if (!res.ok) {
+    toast(res.data?.error || 'Rename failed', 'err');
+    if ($('model-name')) $('model-name').value = m.name;
+    return false;
+  }
+  const savedName = res.data?.name || nextName;
+  m.name = savedName;
+  const entry = state.models.find((x) => x.id === m.id);
+  if (entry) entry.name = savedName;
+  if ($('model-name')) $('model-name').value = savedName;
+  renderLibrary();
+  toast(`Renamed to "${savedName}"`, 'ok');
+  return true;
+}
+
+$('model-name')?.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    e.target.blur();
+  }
+});
+$('model-name')?.addEventListener('blur', (e) => {
+  if (state.selectedModel && !state.selectedModel.builtin && state.selectedModel.mode !== 'stage') {
+    renameSelectedModel(e.target.value);
+  }
+});
+
 // Styled Rename & Delete Modals (no blocking browser prompt/confirm)
 let _renameTarget = null;
 function openRenameModal(m) {
@@ -1785,15 +1869,22 @@ function closeRenameModal() {
 }
 async function confirmRenameModal() {
   if (!_renameTarget) return;
+  const targetId = _renameTarget.id;
   const nextName = ($('rename-input')?.value || '').trim();
   if (!nextName) { toast('Name cannot be empty', 'err'); return; }
-  const res = await apiRenameModel(_renameTarget.id, nextName);
+  const res = await apiRenameModel(targetId, nextName);
   if (!res.ok) { toast(res.data.error || 'Rename failed', 'err'); return; }
-  _renameTarget.name = res.data.name;
-  if (state.selectedModel?.id === _renameTarget.id && $('model-name')) $('model-name').value = res.data.name;
+  const savedName = res.data.name || nextName;
+  _renameTarget.name = savedName;
+  const entry = state.models.find((x) => x.id === targetId);
+  if (entry) entry.name = savedName;
+  if (state.selectedModel?.id === targetId) {
+    state.selectedModel.name = savedName;
+    if ($('model-name')) $('model-name').value = savedName;
+  }
   closeRenameModal();
   renderLibrary();
-  toast(`Renamed to "${res.data.name}"`, 'ok');
+  toast(`Renamed to "${savedName}"`, 'ok');
 }
 $('btn-close-rename')?.addEventListener('click', closeRenameModal);
 $('btn-rename-cancel')?.addEventListener('click', closeRenameModal);
@@ -2018,7 +2109,7 @@ $('mm-erode-px')?.addEventListener('input', (e) => {
 
 window.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
-    for (const id of ['rename-modal', 'delete-modal', 'mask-modal', 'atlas-modal', 'batch-modal', 'mv-modal']) {
+    for (const id of ['rename-modal', 'delete-modal', 'mask-modal', 'atlas-modal', 'batch-modal', 'mv-modal', 'storage-modal', 'rig-preset-modal', 'guide-modal']) {
       const el = $(id);
       if (el && !el.classList.contains('hidden')) { el.classList.add('hidden'); return; }
     }
@@ -2075,9 +2166,7 @@ initStageHooks({
 function closeMvModal() {
   $('mv-modal')?.classList.add('hidden');
 }
-$('btn-close-mv')?.addEventListener('click', closeMvModal);
-$('mv-modal')?.addEventListener('click', (e) => { if (e.target === $('mv-modal')) closeMvModal(); });
-$('btn-mv-views')?.addEventListener('click', async () => {
+async function openMvModal() {
   if (!_slotHasImage('front')) {
     toast('Load or drop a FRONT concept image first!', 'err');
     return;
@@ -2092,6 +2181,7 @@ $('btn-mv-views')?.addEventListener('click', async () => {
   try {
     const res = await fetch('/api/mv-status');
     const st = await res.json();
+    state.mvReady = !!st.ready;
     if (st.ready) {
       if (banner) banner.textContent = `${st.backend} ready (${st.license}). Generates back/left/right views for Seamless Blend.`;
       if ($('mv-prompt') && !$('mv-prompt').value) $('mv-prompt').value = $('model-name')?.value || '';
@@ -2104,41 +2194,52 @@ $('btn-mv-views')?.addEventListener('click', async () => {
   } catch (err) {
     if (banner) banner.textContent = `Status check failed: ${err.message || err}`;
   }
-});
+}
+$('btn-close-mv')?.addEventListener('click', closeMvModal);
+$('mv-modal')?.addEventListener('click', (e) => { if (e.target === $('mv-modal')) closeMvModal(); });
+$('btn-mv-views')?.addEventListener('click', openMvModal);
+
+async function generateMvViewsIntoSlots(overwrite = false, promptOverride = null, seedOverride = null) {
+  const payload = {
+    image_data_url: state.frontDataUrl || undefined,
+    model_id: state.selectedModel?.id || undefined,
+    prompt: promptOverride ?? ($('mv-prompt')?.value || $('model-name')?.value || ''),
+    seed: seedOverride ?? (parseInt($('mv-seed')?.value || $('gen-seed')?.value || '42', 10) || 42),
+    overwrite: !!overwrite,
+  };
+  const res = await fetch('/api/mv-views', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.ok) {
+    throw new Error(data.error || 'Multi-view generation failed');
+  }
+  let loaded = 0;
+  for (const slot of ['back', 'left', 'right', 'top']) {
+    if (data.views?.[slot] && (overwrite || !_slotHasImage(slot))) {
+      state[`${slot}DataUrl`] = data.views[slot];
+      state[`${slot}Cleared`] = false;
+      setSlotPreview(slot, data.views[slot]);
+      loaded++;
+    }
+  }
+  return loaded;
+}
+
 $('btn-mv-run')?.addEventListener('click', async () => {
   const btn = $('btn-mv-run');
   if (!btn) return;
   btn.disabled = true;
   btn.textContent = 'Generating views...';
   try {
-    const overwrite = !!$('mv-overwrite')?.checked;
-    const payload = {
-      image_data_url: state.frontDataUrl || undefined,
-      model_id: state.selectedModel?.id || undefined,
-      prompt: $('mv-prompt')?.value || '',
-      seed: parseInt($('mv-seed')?.value || '42', 10) || 42,
-      overwrite,
-    };
-    const res = await fetch('/api/mv-views', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    const data = await res.json();
-    if (!res.ok || !data.ok) {
-      toast(data.error || 'Multi-view generation failed', 'err');
-      return;
-    }
-    let loaded = 0;
-    for (const slot of ['back', 'left', 'right', 'top']) {
-      if (data.views?.[slot] && (overwrite || !_slotHasImage(slot))) {
-        state[`${slot}DataUrl`] = data.views[slot];
-        state[`${slot}Cleared`] = false;
-        setSlotPreview(slot, data.views[slot]);
-        loaded++;
-      }
-    }
+    const loaded = await generateMvViewsIntoSlots(!!$('mv-overwrite')?.checked);
     closeMvModal();
+    if ($('uv-mode')) {
+      $('uv-mode').value = 'blend';
+      updateBlendViewsWarn();
+    }
     toast(`Generated ${loaded} view(s) — click Re-Bake with Seamless Blend!`, 'ok');
   } catch (err) {
     toast(`Multi-view error: ${err.message || err}`, 'err');
@@ -2148,8 +2249,229 @@ $('btn-mv-run')?.addEventListener('click', async () => {
   }
 });
 
+// One-click AI Seam Repair: MV-Adapter views -> Seamless Blend -> Re-Bake
+$('btn-ai-repair-seams')?.addEventListener('click', async () => {
+  if (!_slotHasImage('front')) {
+    toast('Load or drop a FRONT concept image first!', 'err');
+    return;
+  }
+  const btn = $('btn-ai-repair-seams');
+  const prevLabel = btn?.textContent || 'AI Repair Seams';
+  if (btn) { btn.disabled = true; btn.textContent = 'Checking AI Views...'; }
+  try {
+    const stRes = await fetch('/api/mv-status');
+    const st = await stRes.json().catch(() => ({}));
+    state.mvReady = !!st.ready;
+    if (!st.ready) {
+      if (btn) { btn.textContent = prevLabel; btn.disabled = false; }
+      openMvModal();
+      return;
+    }
+    if (btn) btn.textContent = 'Generating AI Views...';
+    const loaded = await generateMvViewsIntoSlots(false, $('model-name')?.value || '');
+    if ($('uv-mode')) {
+      $('uv-mode').value = 'blend';
+      updateBlendViewsWarn();
+    }
+    if (state.selectedModel?.has_raw) {
+      toast(`Added ${loaded} AI view(s) — re-baking with Seamless Blend...`, 'ok');
+      if (btn) btn.textContent = prevLabel;
+      await handleRebake();
+    } else {
+      toast(`Added ${loaded} AI view(s) with Seamless Blend selected!`, 'ok');
+    }
+  } catch (err) {
+    toast(`AI Repair failed: ${err.message || err}`, 'err');
+  } finally {
+    if (btn) {
+      btn.textContent = prevLabel;
+      btn.disabled = state.jobRunning || !state.selectedModel || state.selectedModel.mode === 'stage' || !(state.selectedModel.has_front || state.selectedModel.has_raw);
+    }
+  }
+});
+
+// ---------------- Saved Assets Folder Selector ----------------
+function closeStorageModal() {
+  $('storage-modal')?.classList.add('hidden');
+}
+async function openStorageModal() {
+  $('storage-modal')?.classList.remove('hidden');
+  try {
+    const d = await apiGetStorage();
+    if ($('storage-path-input')) $('storage-path-input').value = d.path || '';
+    $('storage-env-note')?.classList.toggle('hidden', !d.env_override);
+  } catch (err) {
+    toast(`Could not load assets folder: ${err.message || err}`, 'err');
+  }
+}
+$('btn-storage-dir')?.addEventListener('click', openStorageModal);
+$('btn-close-storage')?.addEventListener('click', closeStorageModal);
+$('btn-storage-cancel')?.addEventListener('click', closeStorageModal);
+$('storage-modal')?.addEventListener('click', (e) => { if (e.target === $('storage-modal')) closeStorageModal(); });
+$('btn-storage-browse')?.addEventListener('click', async () => {
+  const btn = $('btn-storage-browse');
+  if (btn) btn.disabled = true;
+  try {
+    const res = await apiBrowseStorage();
+    if (!res.ok) {
+      toast(res.data?.error || 'Could not open folder picker', 'err');
+      return;
+    }
+    if (!res.data?.canceled && res.data?.path && $('storage-path-input')) {
+      $('storage-path-input').value = res.data.path;
+    }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+});
+async function applyStorageFolder() {
+  const targetPath = ($('storage-path-input')?.value || '').trim();
+  if (!targetPath) { toast('Folder path cannot be empty', 'err'); return; }
+  const btn = $('btn-storage-save');
+  if (btn) btn.disabled = true;
+  try {
+    const res = await apiSetStorage(targetPath);
+    if (!res.ok) { toast(res.data?.error || 'Could not switch folder', 'err'); return; }
+    state.selectedModel = null;
+    state.models = res.data?.models || [];
+    state.customRigPresets = res.data?.rig_presets || [];
+    renderCustomRigPresets(state.customRigPresets);
+    closeStorageModal();
+    await refreshModels();
+    toast(`Assets folder set to ${res.data.path}`, 'ok');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+$('btn-storage-save')?.addEventListener('click', applyStorageFolder);
+$('storage-path-input')?.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') { e.preventDefault(); applyStorageFolder(); }
+});
+
+// ---------------- Saved Custom Bone Presets ----------------
+function renderCustomRigPresets(presets) {
+  const grp = $('custom-rig-presets-group');
+  const sel = $('rig-preset');
+  if (!grp || !sel) return;
+  const prevVal = sel.value;
+  const list = Array.isArray(presets) ? presets : [];
+  state.customRigPresets = list;
+  grp.innerHTML = '';
+  for (const p of list) {
+    const opt = document.createElement('option');
+    opt.value = `custom:${p.id}`;
+    opt.textContent = `${p.name} (${p.base_preset})`;
+    grp.appendChild(opt);
+  }
+  grp.classList.toggle('hidden', list.length === 0);
+  if (prevVal && Array.from(sel.options).some((o) => o.value === prevVal)) {
+    sel.value = prevVal;
+  }
+  const { custom } = resolveRigPreset(sel.value);
+  $('btn-rig-preset-del')?.classList.toggle('hidden', !custom);
+}
+
+async function refreshRigPresets() {
+  try {
+    const d = await apiListRigPresets();
+    renderCustomRigPresets(d.presets || []);
+  } catch (err) {
+    console.warn('refreshRigPresets failed:', err);
+  }
+}
+
+function applyCustomRigPreset(entry) {
+  if (!entry) return;
+  const off = entry.offsets || {};
+  const ho = Number(off.hip_offset ?? 0);
+  const so = Number(off.shoulder_offset ?? 0);
+  const ss = Number(off.shoulder_scale ?? 1);
+  const ls = Number(off.leg_scale ?? 1);
+  const tp = Number(off.tail_pitch ?? 0);
+  if ($('rig-hip-offset')) $('rig-hip-offset').value = String(ho);
+  if ($('rig-hip-val')) $('rig-hip-val').textContent = ho.toFixed(2);
+  if ($('rig-shoulder-offset')) $('rig-shoulder-offset').value = String(so);
+  if ($('rig-shoulder-off-val')) $('rig-shoulder-off-val').textContent = so.toFixed(2);
+  if ($('rig-shoulder-scale')) $('rig-shoulder-scale').value = String(ss);
+  if ($('rig-shoulder-val')) $('rig-shoulder-val').textContent = `${ss.toFixed(2)}×`;
+  if ($('rig-leg-scale')) $('rig-leg-scale').value = String(ls);
+  if ($('rig-leg-val')) $('rig-leg-val').textContent = `${ls.toFixed(2)}×`;
+  if ($('rig-tail-pitch')) $('rig-tail-pitch').value = String(tp);
+  if ($('rig-tail-val')) $('rig-tail-val').textContent = tp.toFixed(2);
+  state.jointOverrides = (entry.joint_overrides && typeof entry.joint_overrides === 'object')
+    ? JSON.parse(JSON.stringify(entry.joint_overrides))
+    : {};
+  $('btn-rig-preset-del')?.classList.remove('hidden');
+  syncClipsForPreset(entry.base_preset, false);
+  updatePipelineCta();
+  if (state.showRigGuide && state.meshVerts?.length) updateRigGuide();
+  toast(`Applied bone preset "${entry.name}"`, 'ok');
+}
+
+function openRigPresetModal() {
+  const { basePreset, custom } = resolveRigPreset($('rig-preset')?.value || 'biped');
+  const inp = $('rig-preset-name-input');
+  if (inp) inp.value = custom ? custom.name : '';
+  const dotCount = Object.keys(state.jointOverrides || {}).length;
+  const off = getRigOffsets();
+  if ($('rp-summary')) {
+    $('rp-summary').textContent = `Base: ${basePreset} • Hip ${off.hip_offset.toFixed(2)} • Shldr ${off.shoulder_offset.toFixed(2)} / ${off.shoulder_scale.toFixed(2)}× • Leg ${off.leg_scale.toFixed(2)}× • Tail ${off.tail_pitch.toFixed(2)} • ${dotCount} dragged dot(s)`;
+  }
+  $('rig-preset-modal')?.classList.remove('hidden');
+  setTimeout(() => { inp?.focus(); inp?.select(); }, 20);
+}
+function closeRigPresetModal() {
+  $('rig-preset-modal')?.classList.add('hidden');
+}
+async function saveRigPresetFromModal() {
+  const name = ($('rig-preset-name-input')?.value || '').trim();
+  if (!name) { toast('Preset name cannot be empty', 'err'); return; }
+  const basePreset = activeBaseRigPreset();
+  const res = await apiSaveRigPreset({
+    name,
+    base_preset: basePreset,
+    offsets: getRigOffsets(),
+    joint_overrides: state.jointOverrides || {},
+  });
+  if (!res.ok) { toast(res.data?.error || 'Could not save preset', 'err'); return; }
+  renderCustomRigPresets(res.data?.presets || []);
+  const savedId = res.data?.preset?.id;
+  if (savedId && $('rig-preset')) {
+    $('rig-preset').value = `custom:${savedId}`;
+    $('btn-rig-preset-del')?.classList.remove('hidden');
+  }
+  closeRigPresetModal();
+  toast(`Saved bone preset "${res.data?.preset?.name || name}"`, 'ok');
+}
+$('btn-rig-preset-save')?.addEventListener('click', openRigPresetModal);
+$('btn-rgh-save-preset')?.addEventListener('click', openRigPresetModal);
+$('btn-close-rp')?.addEventListener('click', closeRigPresetModal);
+$('btn-rp-cancel')?.addEventListener('click', closeRigPresetModal);
+$('btn-rp-save')?.addEventListener('click', saveRigPresetFromModal);
+$('rig-preset-modal')?.addEventListener('click', (e) => { if (e.target === $('rig-preset-modal')) closeRigPresetModal(); });
+$('rig-preset-name-input')?.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') { e.preventDefault(); saveRigPresetFromModal(); }
+});
+$('btn-rig-preset-del')?.addEventListener('click', async () => {
+  const { basePreset, custom } = resolveRigPreset($('rig-preset')?.value || '');
+  if (!custom) return;
+  const res = await apiDeleteRigPreset(custom.id);
+  if (!res.ok) { toast(res.data?.error || 'Could not delete preset', 'err'); return; }
+  renderCustomRigPresets(res.data?.presets || []);
+  if ($('rig-preset')) $('rig-preset').value = basePreset || 'biped';
+  $('btn-rig-preset-del')?.classList.add('hidden');
+  updatePipelineCta();
+  if (state.showRigGuide && state.meshVerts?.length) updateRigGuide();
+  toast(`Deleted bone preset "${custom.name}"`, 'ok');
+});
+
 // ---------------- Boot ----------------
-syncClipsForPreset($('rig-preset')?.value || 'biped', false);
+attachHelpBadges();
+initGuideModal();
+syncClipsForPreset(activeBaseRigPreset(), false);
 updatePipelineCta();
+updateBlendViewsWarn();
+updateUnirigWarn();
 refreshDoctor();
+refreshRigPresets();
 refreshModels();

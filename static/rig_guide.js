@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { $, MAX_UNDO, state, toast, updateUndoButtons } from './state.js';
+import { $, MAX_UNDO, state, toast, updateUndoButtons, resolveRigPreset } from './state.js';
 import { canvas, camera, controls, modelGroup, rigGuideGroup } from './viewer.js';
 
 export function pushRigUndo() {
@@ -650,7 +650,7 @@ function updateRigGuide() {
     updateRigGuideHud();
     return;
   }
-  const preset = $('rig-preset')?.value || 'biped';
+  const preset = resolveRigPreset($('rig-preset')?.value || 'biped').basePreset;
   if (preset === 'prop') {
     rigGuideGroup.visible = false;
     updateRigGuideHud();

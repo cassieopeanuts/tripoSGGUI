@@ -41,3 +41,15 @@ export const apiUnloadGpu = () => _postJson('/api/worker/unload', {});
 export const apiOpenFolder = (model_id) => _postJson('/api/open-folder', { model_id });
 export const apiRenameModel = (model_id, name) => _postJson('/api/rename', { model_id, name });
 export const apiDeleteModel = (model_id) => _postJson('/api/delete', { model_id });
+
+export async function apiGetStorage() {
+  return (await fetch('/api/storage')).json();
+}
+export const apiSetStorage = (path) => _postJson('/api/storage', { path });
+export const apiBrowseStorage = () => _postJson('/api/storage/browse', {});
+
+export async function apiListRigPresets() {
+  return (await fetch('/api/rig-presets')).json();
+}
+export const apiSaveRigPreset = (payload) => _postJson('/api/rig-presets', payload);
+export const apiDeleteRigPreset = (id) => _postJson('/api/rig-presets/delete', { id });
