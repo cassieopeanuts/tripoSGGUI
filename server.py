@@ -191,6 +191,15 @@ def _terminate_proc(proc: Optional[subprocess.Popen[str]]) -> None:
     if proc is None or proc.poll() is not None:
         return
     try:
+        if os.name == "nt":
+            # Kill full process tree so venv python launcher children don't leak RAM
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                capture_output=True,
+                timeout=5.0,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            return
         proc.terminate()
         try:
             proc.wait(timeout=3.0)
@@ -587,26 +596,25 @@ def _get_doctor(force: bool = False) -> Dict[str, Any]:
     with DOCTOR_LOCK:
         if DOCTOR_CACHE is not None and not force:
             return DOCTOR_CACHE
-    try:
-        proc = subprocess.run(
-            [str(VENV_PY), str(WORKER_PY), "--mode", "doctor", "--device", REQ_DEVICE],
-            cwd=str(HERE),
-            env=_worker_env(),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=180,
-        )
-        data = json.loads(proc.stdout) if proc.stdout.strip() else {"ready": False, "error": proc.stderr.strip()}
-        data["ready"] = (proc.returncode == 0)
-    except Exception as e:
-        data = {"ready": False, "error": str(e)}
-    data["unirig_ready"] = bool(os.environ.get("TRIPOSG_UNIRIG_CMD", "").strip())
-    data["mv_ready"] = bool(get_mv_status().get("ready", False))
-    with DOCTOR_LOCK:
+        try:
+            proc = subprocess.run(
+                [str(VENV_PY), str(WORKER_PY), "--mode", "doctor", "--device", REQ_DEVICE],
+                cwd=str(HERE),
+                env=_worker_env(),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=180,
+            )
+            data = json.loads(proc.stdout) if proc.stdout.strip() else {"ready": False, "error": proc.stderr.strip()}
+            data["ready"] = (proc.returncode == 0)
+        except Exception as e:
+            data = {"ready": False, "error": str(e)}
+        data["unirig_ready"] = bool(os.environ.get("TRIPOSG_UNIRIG_CMD", "").strip())
+        data["mv_ready"] = bool(get_mv_status().get("ready", False))
         DOCTOR_CACHE = data
-    return data
+        return data
 
 
 def _rig_presets_path() -> Path:
@@ -1027,7 +1035,7 @@ def _run_mv_views_job(
                         _set_job(stage="AI Views: Loading SDXL (first run downloads ~7.5 GB)...", progress=14)
                     elif "Loading MV-Adapter weights" in ln:
                         _set_job(stage="AI Views: Loading MV-Adapter weights...", progress=28)
-                    elif "Moving pipeline to" in ln:
+                    elif "Enabling CPU offload" in ln or "Moving pipeline to" in ln:
                         _set_job(stage="AI Views: Moving pipeline to GPU...", progress=38)
                     elif "Generating " in ln and "views (" in ln:
                         _set_job(stage="AI Views: Generating side & back views...", progress=42)

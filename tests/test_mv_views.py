@@ -103,6 +103,17 @@ class TestMvViews(unittest.TestCase):
             _dt, dt_name = mv_views._pick_dtype("cpu")
             self.assertEqual(dt_name, "fp32")
 
+    def test_low_ram_12gb_guardrails_present(self) -> None:
+        mv_src = (Path(mv_views.__file__).resolve()).read_text(encoding="utf-8")
+        code_only = "\n".join(ln for ln in mv_src.splitlines() if not ln.lstrip().startswith("#"))
+        self.assertIn('"low_cpu_mem_usage": True', code_only)
+        self.assertIn('pipe_load_kwargs["variant"] = "fp16"', code_only)
+        self.assertIn("enable_model_cpu_offload", code_only)
+        # enable_attention_slicing() MUST NEVER be called (replaces MV-Adapter attention processors!)
+        self.assertNotIn("pipe.enable_attention_slicing(", code_only)
+        self.assertNotIn("pipe.enable_sequential_cpu_offload(", code_only)
+        self.assertIn('"cross_attention_kwargs": {"scale": 1.0}', code_only)
+
 
 if __name__ == "__main__":
     unittest.main()

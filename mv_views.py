@@ -278,7 +278,7 @@ def _run_mvadapter_cross_gpu(
     else:
         if device == "mps" and 0.0 < vram_gb <= 16.0:
             size = 512
-        elif device == "cuda" and 0.0 < vram_gb < 10.0:
+        elif device in ("cuda", "xpu") and 0.0 < vram_gb < 11.0:
             size = 512
         else:
             size = 768
@@ -306,9 +306,24 @@ def _run_mvadapter_cross_gpu(
         flush=True,
     )
 
-    print("[MV-ADAPTER] Loading SDXL VAE & pipeline (first run downloads ~7.5 GB into .hf_cache)...", flush=True)
-    vae = AutoencoderKL.from_pretrained(vae_model, torch_dtype=dtype)
-    pipe = MVAdapterI2MVSDXLPipeline.from_pretrained(base_model, vae=vae, torch_dtype=dtype)
+    print(
+        f"[MV-ADAPTER] Loading SDXL VAE & pipeline ({dtype_name}, low_cpu_mem_usage)...",
+        flush=True,
+    )
+    vae = AutoencoderKL.from_pretrained(vae_model, torch_dtype=dtype, low_cpu_mem_usage=True)
+    pipe_load_kwargs: Dict[str, Any] = {
+        "vae": vae,
+        "torch_dtype": dtype,
+        "low_cpu_mem_usage": True,
+    }
+    if dtype_name == "fp16":
+        pipe_load_kwargs["variant"] = "fp16"
+    try:
+        pipe = MVAdapterI2MVSDXLPipeline.from_pretrained(base_model, **pipe_load_kwargs)
+    except (OSError, ValueError):
+        # Fallback if a custom TRIPOSG_MV_BASE_MODEL repo lacks .fp16.safetensors
+        pipe_load_kwargs.pop("variant", None)
+        pipe = MVAdapterI2MVSDXLPipeline.from_pretrained(base_model, **pipe_load_kwargs)
     pipe.scheduler = ShiftSNRScheduler.from_scheduler(
         pipe.scheduler,
         shift_mode="interpolated",
@@ -317,21 +332,67 @@ def _run_mvadapter_cross_gpu(
     print(f"[MV-ADAPTER] Loading MV-Adapter weights ({adapter_repo})...", flush=True)
     pipe.init_custom_adapter(num_views=num_views)
     pipe.load_custom_adapter(adapter_repo, weight_name="mvadapter_i2mv_sdxl.safetensors")
+    gc.collect()
 
-    pipe.enable_vae_slicing()
-    pipe.enable_vae_tiling()
+    # IMPORTANT: NEVER call pipe.enable_attention_slicing() here — it replaces
+    # MV-Adapter's custom cross-view attention processors and destroys reference conditioning!
+    # Also avoid pipe.vae.enable_tiling() (very slow/hang-prone on XPU); we free the UNet
+    # and decode 1 latent view at a time below instead.
+    if hasattr(pipe, "vae") and pipe.vae is not None and hasattr(pipe.vae, "enable_slicing"):
+        pipe.vae.enable_slicing()
+
+    eff_prompt = f"{prompt.strip()}, high quality" if prompt and prompt.strip() else "high quality"
+    neg_prompt = "watermark, ugly, deformed, noisy, blurry, low contrast"
+
+    # Pre-encode prompts and free ~1.7 GB text encoders before moving UNet to GPU
+    # (critical to stay inside 12 GB VRAM on Intel Arc B580 / RTX 3060 / 4070).
+    prompt_embeds_kwargs: Dict[str, Any] = {}
     try:
-        pipe.enable_attention_slicing("auto")
-    except Exception:
-        pass
+        print(f"[MV-ADAPTER] Encoding prompt & freeing text encoders (~1.7 GB VRAM)...", flush=True)
+        if getattr(pipe, "text_encoder", None) is not None:
+            pipe.text_encoder.to(device=device, dtype=dtype)
+        if getattr(pipe, "text_encoder_2", None) is not None:
+            pipe.text_encoder_2.to(device=device, dtype=dtype)
+        with torch.inference_mode():
+            p_emb, neg_emb, pooled_emb, neg_pooled_emb = pipe.encode_prompt(
+                prompt=eff_prompt,
+                device=device,
+                num_images_per_prompt=1,  # pipe.__call__ duplicates by num_views!
+                do_classifier_free_guidance=(float(guidance_scale) > 1.0),
+                negative_prompt=neg_prompt,
+            )
+        prompt_embeds_kwargs = {
+            "prompt_embeds": p_emb,
+            "negative_prompt_embeds": neg_emb,
+            "pooled_prompt_embeds": pooled_emb,
+            "negative_pooled_prompt_embeds": neg_pooled_emb,
+        }
+        pipe.text_encoder = None
+        pipe.text_encoder_2 = None
+        gc.collect()
+        _empty_cache(device)
+    except Exception as enc_err:
+        print(f"[MV-ADAPTER] Prompt pre-encode skipped ({enc_err}); keeping text encoders loaded.", flush=True)
 
-    print(f"[MV-ADAPTER] Moving pipeline to {device} ({dtype_name})...", flush=True)
-    if device == "cuda" and 0.0 < vram_gb < 14.0:
+    if device == "cuda" and 0.0 < vram_gb < 10.0:
+        print(f"[MV-ADAPTER] Enabling model CPU offload for {vram_gb:.1f} GB CUDA...", flush=True)
         pipe.enable_model_cpu_offload()
-        pipe.cond_encoder.to(device=device, dtype=dtype)
+        if hasattr(pipe, "cond_encoder") and pipe.cond_encoder is not None:
+            pipe.cond_encoder.to(device=device, dtype=dtype)
     else:
-        pipe.to(device=device, dtype=dtype)
-        pipe.cond_encoder.to(device=device, dtype=dtype)
+        print(f"[MV-ADAPTER] Moving pipeline to {device} ({dtype_name})...", flush=True)
+        if hasattr(pipe, "unet") and pipe.unet is not None:
+            pipe.unet.to(device=device, dtype=dtype)
+        if hasattr(pipe, "vae") and pipe.vae is not None:
+            pipe.vae.to(device=device, dtype=dtype)
+        if hasattr(pipe, "cond_encoder") and pipe.cond_encoder is not None:
+            pipe.cond_encoder.to(device=device, dtype=dtype)
+        if getattr(pipe, "text_encoder", None) is not None:
+            pipe.text_encoder.to(device=device, dtype=dtype)
+        if getattr(pipe, "text_encoder_2", None) is not None:
+            pipe.text_encoder_2.to(device=device, dtype=dtype)
+    gc.collect()
+    _empty_cache(device)
 
     cams = get_orthogonal_camera(
         elevation_deg=[0] * num_views,
@@ -368,8 +429,13 @@ def _run_mvadapter_cross_gpu(
         "control_conditioning_scale": 1.0,
         "reference_image": ref_img,
         "reference_conditioning_scale": 1.0,
-        "negative_prompt": "watermark, ugly, deformed, noisy, blurry, low contrast, text",
+        "cross_attention_kwargs": {"scale": 1.0},
     }
+    if prompt_embeds_kwargs:
+        pipe_kwargs.update(prompt_embeds_kwargs)
+    else:
+        pipe_kwargs["prompt"] = eff_prompt
+        pipe_kwargs["negative_prompt"] = neg_prompt
     if int(seed) >= 0:
         pipe_kwargs["generator"] = generator
     try:
@@ -379,19 +445,44 @@ def _run_mvadapter_cross_gpu(
         pass
 
     print(f"[MV-ADAPTER] Generating {num_views} views ({int(steps)} steps at {size}x{size})...", flush=True)
+    pipe_kwargs["output_type"] = "latent"
     with torch.inference_mode():
-        images = pipe(prompt, **pipe_kwargs).images
+        latents = pipe(**pipe_kwargs).images
+
+    # Free UNet + adapter (~8 GB VRAM) BEFORE VAE decode so decoding 768x768 views
+    # never overflows 12 GB VRAM or stalls on XPU/CUDA/MPS.
+    vae_mod = pipe.vae
+    scaling = float(getattr(vae_mod.config, "scaling_factor", 0.13025))
+    try:
+        pipe.unet = None
+        pipe.cond_encoder = None
+        del control_images
+    except Exception:
+        pass
+    gc.collect()
+    _empty_cache(device)
+
+    from PIL import Image as _PILImage
+    import numpy as _np
 
     slot_map = {1: "right", 2: "back", 3: "left"}
     saved: Dict[str, Path] = {}
-    for idx, slot in slot_map.items():
-        if idx < len(images):
+    print(f"[MV-ADAPTER] Decoding {len(slot_map)} views cleanly (UNet freed)...", flush=True)
+    with torch.inference_mode():
+        for idx, slot in slot_map.items():
+            if idx >= latents.shape[0]:
+                continue
+            z = (latents[idx : idx + 1].to(device=device, dtype=vae_mod.dtype)) / scaling
+            decoded = vae_mod.decode(z, return_dict=False)[0]
+            img_arr = (decoded[0].float().clamp(-1.0, 1.0) * 0.5 + 0.5).permute(1, 2, 0).cpu().numpy()
+            img_u8 = (img_arr * 255.0).round().clip(0, 255).astype(_np.uint8)
             dst = out_p / f"{slot}.png"
-            images[idx].convert("RGB").save(dst, format="PNG")
+            _PILImage.fromarray(img_u8, mode="RGB").save(dst, format="PNG")
             saved[slot] = dst
+            print(f"[MV-ADAPTER] Decoded {slot}.png", flush=True)
     print(f"[MV-ADAPTER] Saved views: {', '.join(saved.keys())}", flush=True)
 
-    del pipe, vae, control_images
+    del pipe, vae, vae_mod, latents
     gc.collect()
     _empty_cache(device)
 
@@ -411,10 +502,13 @@ def generate_side_views(
     out_dir: Path,
     prompt: str = "",
     seed: int = 42,
-    steps: int = 30,
+    steps: Optional[int] = None,
     resolution: Optional[int] = None,
     device: str = "auto",
 ) -> Tuple[Dict[str, Path], Dict[str, Any]]:
+    if steps is None:
+        env_steps = os.environ.get("TRIPOSG_MV_STEPS", "").strip()
+        steps = int(env_steps) if env_steps.isdigit() else 20
     """Generate consistent back/left/right side views from a single front image on any GPU."""
     front_p = Path(front_path).resolve()
     out_p = Path(out_dir).resolve()
@@ -461,7 +555,7 @@ def main() -> None:
     parser.add_argument("--out-dir", default=None)
     parser.add_argument("--prompt", default="")
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--steps", type=int, default=30)
+    parser.add_argument("--steps", type=int, default=None)
     parser.add_argument("--resolution", type=int, default=None)
     parser.add_argument("--device", choices=["auto", "cuda", "xpu", "mps", "cpu"], default="auto")
     args = parser.parse_args()

@@ -1,12 +1,25 @@
-# TripoSG Studio (`tripoSGGUI`) — v1.4.0
+# TripoSG Studio (`tripoSGGUI`) — v1.4.1
 
 A **100% offline, MIT-licensed, cross-GPU / cross-OS** local web GUI for turning **concept images (Front + optional Back / Left / Right / Top + dual Normal maps)** into watertight, textured, rigged, animated, and stage-assembled **game-ready `.glb` assets** using **[TripoSG](https://github.com/VAST-AI-Research/TripoSG)** + **Blender 4.2+/5.x** + **Three.js**.
 
 No subscriptions, no cloud credits, no CDN requests, no non-commercial weights.
 
-![TripoSG Studio v1.4.0](docs/screenshot_studio.png)
+![TripoSG Studio v1.4.1](docs/screenshot_studio.png)
 
 ---
+
+## What's New in v1.4.1
+
+- **MV-Adapter Quality, 12 GB VRAM & Speed Fixes (`mv_views.py`)**:
+  - Removed `enable_attention_slicing()` — it overwrote MV-Adapter's custom cross-view attention processors and broke reference conditioning.
+  - Added `variant="fp16"` (with fallback) and `low_cpu_mem_usage=True` (~6.5 GB SDXL base instead of ~13 GB `fp32`).
+  - Pre-encodes prompts (`num_images_per_prompt=1`) and frees both SDXL text encoders (**`~1.7 GB` VRAM**) before moving the UNet to GPU.
+  - Removed slow `enable_sequential_cpu_offload()` & `enable_tiling()` (which hung VAE decode on XPU); now frees the UNet (~8 GB VRAM) before decoding only the 3 needed views (`right`, `back`, `left`) 1 at a time from `output_type="latent"`.
+  - Defaulted to `20` steps (`TRIPOSG_MV_STEPS` override) and `768×768` on `≥ 11 GB` GPUs (`TRIPOSG_MV_RES` override), reaching **`~2.4 steps/s`** on Intel Arc B580 during denoising, plus official `cross_attention_kwargs={"scale": 1.0}` and `pipe.vae.enable_slicing()`.
+- **Server Stability & Cleanup (`server.py`)**:
+  - Fixed `_get_doctor()` single-flight locking (`DOCTOR_LOCK` held across `subprocess.run`) to stop duplicate parallel `worker.py --mode doctor` processes from thrashing RAM/disk on startup.
+  - Updated `_terminate_proc()` on Windows to run `taskkill /T /F /PID` so canceling or stopping never leaves orphaned `.venv` child processes consuming RAM.
+- **Regression Guard** — added `test_low_ram_12gb_guardrails_present` (**38** unit tests total).
 
 ## What's New in v1.4.0
 
