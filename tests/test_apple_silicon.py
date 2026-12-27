@@ -31,11 +31,14 @@ class TestAppleSiliconSupport(unittest.TestCase):
 
     def test_install_sh_handles_mps_rosetta_and_cur_backend(self) -> None:
         install_sh = (HERE / "install.sh").read_text(encoding="utf-8")
-        self.assertIn("sysctl.proc_translated", install_sh)
-        self.assertIn("arch -arm64 ./install.sh mps", install_sh)
-        self.assertIn("t.backends.mps.is_available()", install_sh)
-        self.assertIn("brew install --cask blender", install_sh)
-        self.assertIn("Intel Mac detected", install_sh)
+        wizard_src = (HERE / "setup_wizard.py").read_text(encoding="utf-8")
+        self.assertIn("PYTORCH_ENABLE_MPS_FALLBACK", install_sh)
+        self.assertIn("setup_wizard.py", install_sh)
+        self.assertIn("sysctl.proc_translated", wizard_src)
+        self.assertIn("arch -arm64 ./install.sh mps", wizard_src)
+        self.assertIn("t.backends.mps.is_available()", wizard_src)
+        self.assertIn("brew install --cask blender", wizard_src)
+        self.assertIn("Intel Mac detected", wizard_src)
 
     def test_rigging_locates_macos_blender_app_bundles(self) -> None:
         with mock.patch.object(rigging.sys, "platform", "darwin"):

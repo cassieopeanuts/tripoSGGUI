@@ -87,6 +87,55 @@ class TestStudioConfigAndPresets(unittest.TestCase):
         self.assertIn("HERE", loaded)
         self.assertIn("VENV_PY", loaded)
 
+    def test_setup_wizard_and_launcher_config_env(self):
+        import launcher
+        import setup_wizard
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_p = Path(td) / ".triposg_studio_config.json"
+            cfg_p.write_text(
+                json.dumps({
+                    "backend": "xpu",
+                    "device": "xpu",
+                    "weights_dir": str(Path(td) / "w"),
+                    "output_dir": str(Path(td) / "o"),
+                }),
+                encoding="utf-8",
+            )
+            with mock.patch.object(launcher, "CONFIG_PATH", cfg_p):
+                with mock.patch.dict(os.environ, {}, clear=False):
+                    for k in ("TRIPOSG_WEIGHTS_DIR", "TRIPOSG_OUTPUT_DIR", "TRIPOSG_DEVICE"):
+                        os.environ.pop(k, None)
+                    env = launcher.build_env()
+                    self.assertEqual(env["TRIPOSG_DEVICE"], "xpu")
+                    self.assertTrue(env["TRIPOSG_WEIGHTS_DIR"].endswith("w"))
+                    self.assertTrue(env["TRIPOSG_OUTPUT_DIR"].endswith("o"))
+                    self.assertEqual(env["PYTORCH_ENABLE_MPS_FALLBACK"], "1")
+
+        self.assertIn("cuda", setup_wizard.BACKEND_META)
+        self.assertIn("xpu", setup_wizard.BACKEND_META)
+        self.assertIn("mps", setup_wizard.BACKEND_META)
+        self.assertIn("rocm", setup_wizard.BACKEND_META)
+
+    def test_rename_model_folder_on_disk_and_collision(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            f1 = root / "3e504c9a_20261225"
+            f1.mkdir()
+            (f1 / "meta.json").write_text(json.dumps({"name": "old name"}), encoding="utf-8")
+            f2 = root / "first_cat_16k"
+            f2.mkdir()
+            (f2 / "meta.json").write_text(json.dumps({"name": "first cat 16k"}), encoding="utf-8")
+
+            with mock.patch.object(server, "STORAGE_DIR", root):
+                new_f, new_id, renamed = server._rename_model_folder(f1, f1.name, "First Cat 16k", builtin=False)
+                self.assertTrue(renamed)
+                self.assertEqual(new_id, "first_cat_16k_2")
+                self.assertTrue(new_f.is_dir())
+                self.assertFalse(f1.exists())
+                meta = json.loads((new_f / "meta.json").read_text(encoding="utf-8"))
+                self.assertEqual(meta["name"], "First Cat 16k")
+
 
 if __name__ == "__main__":
     unittest.main()

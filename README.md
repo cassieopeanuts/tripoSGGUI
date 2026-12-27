@@ -1,12 +1,20 @@
-# TripoSG Studio (`tripoSGGUI`) — v1.3.1
+# TripoSG Studio (`tripoSGGUI`) — v1.4.0
 
 A **100% offline, MIT-licensed, cross-GPU / cross-OS** local web GUI for turning **concept images (Front + optional Back / Left / Right / Top + dual Normal maps)** into watertight, textured, rigged, animated, and stage-assembled **game-ready `.glb` assets** using **[TripoSG](https://github.com/VAST-AI-Research/TripoSG)** + **Blender 4.2+/5.x** + **Three.js**.
 
 No subscriptions, no cloud credits, no CDN requests, no non-commercial weights.
 
-![TripoSG Studio v1.3.1](docs/screenshot_studio.png)
+![TripoSG Studio v1.4.0](docs/screenshot_studio.png)
 
 ---
+
+## What's New in v1.4.0
+
+- **Guided Cross-Platform Setup Wizard (`setup_wizard.py`)** — pure-stdlib dark GUI (`tkinter`, with interactive `--cli` fallback for headless Linux) replacing raw batch/shell prompts. Auto-detects OS, RAM, free disk, **all GPUs** (`CUDA` + VRAM, `Intel Arc XPU`, `AMD ROCm`, `Apple Silicon MPS` + Rosetta check), Python 3.10–3.13, and Blender 4.2+/5.x (with `Locate…` & `Download`). Walks users through compute backend, SSD weights folder, saved assets folder, optional `MV-Adapter` (Apache-2.0), and shortcut creation, saving everything in `.triposg_studio_config.json`.
+- **Seamless Windowless App Launcher (`launcher.py`)** — runs without a lingering terminal window (`pythonw.exe` Desktop `.lnk` on Windows, native **`~/Applications/TripoSG Studio.app`** on macOS, `.desktop` menu entry on Linux). Opens TripoSG Studio in a dedicated app-style browser window (`Chrome` / `Edge` / `Brave` `--app` mode) with a compact control bar (`Open Studio`, `Assets`, `Log`, `Stop & Quit`). Supports `--stop`, `--no-ui`, and `--console` on `start.bat`/`start.sh`.
+- **Live Progress Bar, Streaming Logs & `Cancel` for `AI Repair Seams` / `AI Views`** — converted `/api/mv-views` to an async `JOB_STATE` job (`202 Accepted`) streaming SDXL download, MV-Adapter load, and per-step diffusion progress (`callback_on_step_end`) into `#job-drawer`, collapsing `tqdm` redraws cleanly, supporting **`Cancel`**, and chaining **`Re-Bake` (`Seamless Blend`)** smoothly (`start_progress=76`, never jumping backwards).
+- **Real OS Folder & Download Filename Renaming** — renaming via top **`Model Name`** (`Enter`/blur) or card **`✎`** modal now updates `meta.json["name"]` **and** renames the folder on disk to a clean deduplicated slug (e.g., `first_cat_16k`, `_2` on collision), uses the slug for `Download GLB` / atlas filenames, guards active jobs & locked Explorer folders (`409`), and syncs URLs in-place without resetting the camera.
+- **Expanded Tests** — added `test_setup_wizard_and_launcher_config_env` and `test_rename_model_folder_on_disk_and_collision` (**37** unit tests total).
 
 ## What's New in v1.3.1
 
@@ -146,9 +154,8 @@ Exports multi-clip **`animated.glb`** (Blender slotted Actions + NLA tracks):
 git clone https://github.com/cassieopeanuts/tripoSGGUI.git
 cd tripoSGGUI
 install.bat
-start.bat
 ```
-*(Or force a backend: `install.bat cuda`, `install.bat xpu`, or `install.bat cpu`.)*
+This opens the **Setup Wizard** (auto-detects your GPU/RAM/Blender, lets you pick backend & SSD folders, and creates a **windowless Desktop shortcut** `TripoSG Studio`). Afterward, double-click the shortcut or run `start.bat` (`start.bat --console` for terminal logs).
 
 ### macOS / Linux
 ```bash
@@ -156,11 +163,10 @@ git clone https://github.com/cassieopeanuts/tripoSGGUI.git
 cd tripoSGGUI
 chmod +x install.sh start.sh
 ./install.sh
-./start.sh
 ```
-*(Or force a backend: `./install.sh mps`, `./install.sh cuda`, `./install.sh rocm`, `./install.sh xpu`, or `./install.sh cpu`. On Apple Silicon Macs, run inside a native `arm64` terminal — e.g. `arch -arm64 ./install.sh mps` — and install Blender via `brew install --cask blender`.)*
+This opens the **Setup Wizard** (or run `./install.sh --cli` on headless machines). On macOS it creates **`~/Applications/TripoSG Studio.app`** (Spotlight/Launchpad/Finder), and on Linux a `.desktop` menu entry. Run `./start.sh` anytime (`./start.sh --console` for terminal logs, or `python launcher.py --stop` to stop). On Apple Silicon Macs, use a native `arm64` terminal (`arch -arm64 ./install.sh`) and install Blender via `brew install --cask blender`.
 
-Open **`http://127.0.0.1:8765`** in your browser.
+Open **`http://127.0.0.1:8765`** in your browser (launched automatically in app mode).
 
 ---
 
@@ -185,7 +191,7 @@ See **[PROMPT_GUIDE.md](PROMPT_GUIDE.md)** for the **7 universal rules** and cop
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `TRIPOSG_WEIGHTS_DIR` | `./weights` | Store the ~8 GB TripoSG weights on an SSD |
+| `TRIPOSG_WEIGHTS_DIR` | `./weights` *(or `.triposg_studio_config.json`)* | Store the ~8 GB TripoSG weights on an SSD |
 | `TRIPOSG_OUTPUT_DIR` | `./output` *(or `.triposg_studio_config.json`)* | Override output directory for generated assets & `_rig_presets.json` |
 | `TRIPOSG_DEVICE` | `auto` | Force `cuda`, `xpu`, `mps`, or `cpu` |
 | `TRIPOSG_DTYPE` | `auto` | Force `fp16`, `bf16`, or `fp32` |

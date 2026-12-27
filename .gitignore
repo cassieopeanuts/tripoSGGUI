@@ -12,6 +12,7 @@ weights/
 output/
 mv_adapter/
 .triposg_studio_config.json
+.triposg_studio.log
 *.safetensors
 *.ckpt
 *.onnx

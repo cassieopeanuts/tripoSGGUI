@@ -79,6 +79,18 @@ def _resolve_initial_storage_dir() -> Path:
     return (HERE / "output").resolve()
 
 
+def _apply_studio_config_defaults() -> Dict[str, Any]:
+    cfg = _load_studio_config()
+    if cfg.get("weights_dir"):
+        os.environ.setdefault("TRIPOSG_WEIGHTS_DIR", str(cfg["weights_dir"]))
+    if cfg.get("device") and str(cfg["device"]).strip().lower() in ("cuda", "xpu", "mps", "cpu", "auto"):
+        os.environ.setdefault("TRIPOSG_DEVICE", str(cfg["device"]).strip().lower())
+    if cfg.get("blender_bin") and Path(str(cfg["blender_bin"])).is_file():
+        os.environ.setdefault("BLENDER_BIN", str(cfg["blender_bin"]))
+    return cfg
+
+
+_STUDIO_CFG_BOOT = _apply_studio_config_defaults()
 STORAGE_DIR = _resolve_initial_storage_dir()
 WORKER_PY = HERE / "worker.py"
 REQ_DEVICE = os.environ.get("TRIPOSG_DEVICE", "auto").strip().lower() or "auto"
@@ -635,6 +647,36 @@ def _save_meta(folder: Path, name: str, mode: str, params: Dict[str, Any]) -> No
     meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+def _rename_model_folder(folder: Path, old_id: str, new_name: str, builtin: bool) -> Tuple[Path, str, bool]:
+    """Update meta.json['name'] and rename non-builtin asset folder on disk cleanly."""
+    _update_meta_field(folder, "name", new_name)
+    if builtin:
+        return folder, old_id, False
+    storage_root = STORAGE_DIR.resolve()
+    try:
+        folder.resolve().relative_to(storage_root)
+    except ValueError:
+        return folder, old_id, False
+
+    base_slug = _slugify(new_name)
+    candidate_id = base_slug
+    if candidate_id != old_id:
+        idx = 2
+        while (storage_root / candidate_id).exists():
+            # Allow case-only rename on Windows/macOS where exists() matches the same folder
+            if (storage_root / candidate_id).resolve() == folder.resolve():
+                break
+            candidate_id = f"{base_slug[:70]}_{idx}"
+            idx += 1
+    if not SAFE_ID_RE.match(candidate_id):
+        return folder, old_id, False
+    new_folder = (storage_root / candidate_id).resolve()
+    if new_folder == folder.resolve():
+        return folder, old_id, False
+    folder.rename(new_folder)
+    return new_folder, candidate_id, True
+
+
 def _update_meta_field(folder: Path, key: str, value: Any) -> None:
     meta_path = folder / "meta.json"
     meta: Dict[str, Any] = {}
@@ -851,7 +893,14 @@ def _run_generate_job(model_id: str, folder: Path, cfg: Dict[str, Any]) -> None:
                 _set_job(stage="Baking animations (Blender)...", progress=92)
 
                 def on_chain_anim(ln: str) -> None:
-                    _append_log(ln)
+                    if "it/s" in ln or "B/s" in ln:
+                        with JOB_LOCK:
+                            if JOB_STATE["logs"] and ("it/s" in JOB_STATE["logs"][-1] or "B/s" in JOB_STATE["logs"][-1]):
+                                JOB_STATE["logs"][-1] = ln
+                            else:
+                                JOB_STATE["logs"].append(ln)
+                    else:
+                        _append_log(ln)
                     if "Baked procedural clip" in ln or "Retargeted external clip" in ln:
                         _set_job(stage=ln.strip().replace("[ANIM] ", ""), progress=96)
 
@@ -905,7 +954,168 @@ def _run_generate_job(model_id: str, folder: Path, cfg: Dict[str, Any]) -> None:
                 pass
 
 
-def _run_rebake_job(model_id: str, folder: Path, cfg: Dict[str, Any]) -> None:
+def _run_mv_views_job(
+    model_id: Optional[str],
+    model_folder: Optional[Path],
+    front_src: Path,
+    tmp_dir: Path,
+    prompt: str,
+    seed: int,
+    overwrite: bool,
+    auto_rebake: bool,
+    rebake_cfg: Optional[Dict[str, Any]] = None,
+) -> None:
+    try:
+        if WARM_WORKER.loaded:
+            _set_job(stage="Unloading TripoSG VRAM for AI Views...", progress=5)
+            WARM_WORKER.unload()
+        if CANCEL_EVENT.is_set():
+            raise _JobCanceledError("Canceled.")
+
+        out_mv = tmp_dir / "mv_out"
+        cmd = [
+            str(VENV_PY), "-u", str(HERE / "mv_views.py"),
+            "--mode", "generate",
+            "--input", str(front_src),
+            "--out-dir", str(out_mv),
+            "--prompt", prompt,
+            "--seed", str(seed),
+        ]
+        _set_job(stage="AI Views: Starting MV-Adapter...", progress=8)
+        _append_log(f"[MV] $ {' '.join(cmd)}")
+
+        env = _worker_env()
+        env["TQDM_DISABLE"] = "0"
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(HERE),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+        _set_active_proc(proc)
+        step_re = re.compile(r"\[MV-ADAPTER\]\s+Step\s+(\d+)\s*/\s*(\d+)")
+        meta: Dict[str, Any] = {}
+        try:
+            assert proc.stdout is not None
+            for raw_ln in proc.stdout:
+                if CANCEL_EVENT.is_set():
+                    _terminate_proc(proc)
+                    raise _JobCanceledError("AI Views canceled.")
+                # Split carriage-return tqdm redraws into clean log entries
+                parts = [p.strip() for p in raw_ln.replace("\r", "\n").splitlines() if p.strip()]
+                for ln in parts:
+                    if ln.startswith("MV_RESULT_JSON="):
+                        try:
+                            meta = json.loads(ln[len("MV_RESULT_JSON="):].strip())
+                        except Exception:
+                            pass
+                        continue
+                    if "it/s" in ln or "B/s" in ln:
+                        with JOB_LOCK:
+                            if JOB_STATE["logs"] and ("it/s" in JOB_STATE["logs"][-1] or "B/s" in JOB_STATE["logs"][-1]):
+                                JOB_STATE["logs"][-1] = ln
+                            else:
+                                JOB_STATE["logs"].append(ln)
+                    else:
+                        _append_log(ln)
+                    if "Loading SDXL VAE" in ln:
+                        _set_job(stage="AI Views: Loading SDXL (first run downloads ~7.5 GB)...", progress=14)
+                    elif "Loading MV-Adapter weights" in ln:
+                        _set_job(stage="AI Views: Loading MV-Adapter weights...", progress=28)
+                    elif "Moving pipeline to" in ln:
+                        _set_job(stage="AI Views: Moving pipeline to GPU...", progress=38)
+                    elif "Generating " in ln and "views (" in ln:
+                        _set_job(stage="AI Views: Generating side & back views...", progress=42)
+                    else:
+                        m = step_re.search(ln)
+                        if m:
+                            cur, tot = int(m.group(1)), max(1, int(m.group(2)))
+                            span = 30.0 if auto_rebake else 52.0
+                            pct = min(94, 42 + int(span * cur / tot))
+                            _set_job(stage=f"AI Views: Diffusion step {cur}/{tot}...", progress=pct)
+            rc = proc.wait()
+        finally:
+            _set_active_proc(None)
+
+        if CANCEL_EVENT.is_set():
+            raise _JobCanceledError("AI Views canceled.")
+        if rc != 0:
+            tail = ""
+            with JOB_LOCK:
+                tail = "\n".join(JOB_STATE["logs"][-6:])
+            raise RuntimeError(f"MV-Adapter exited with code {rc}. {tail}")
+
+        saved = {
+            slot: (out_mv / f"{slot}.png")
+            for slot in ("back", "left", "right", "top")
+            if (out_mv / f"{slot}.png").is_file()
+        }
+        if not saved:
+            raise RuntimeError("No side views were generated by MV-Adapter.")
+
+        views_b64: Dict[str, str] = {}
+        copied: List[str] = []
+        for slot, p_out in saved.items():
+            views_b64[slot] = "data:image/png;base64," + base64.b64encode(p_out.read_bytes()).decode("ascii")
+            if model_folder is not None and model_id and not str(model_id).startswith("builtin:"):
+                dst_file = model_folder / f"{slot}.png"
+                if overwrite or not dst_file.is_file():
+                    shutil.copy2(p_out, dst_file)
+                    copied.append(slot)
+        _append_log(f"[MV] Ready views: {', '.join(sorted(saved.keys()))}" + (f" (saved: {', '.join(copied)})" if copied else ""))
+
+        if auto_rebake and model_folder is not None and model_id and (model_folder / "raw_triposg.glb").is_file():
+            cfg = dict(rebake_cfg or {})
+            cfg["uv_mode"] = "blend"
+            meta_path = model_folder / "meta.json"
+            if meta_path.is_file():
+                try:
+                    mjson = json.loads(meta_path.read_text(encoding="utf-8"))
+                    if isinstance(mjson.get("params"), dict):
+                        mjson["params"]["uv_mode"] = "blend"
+                        meta_path.write_text(json.dumps(mjson, indent=2), encoding="utf-8")
+                except Exception:
+                    pass
+            _set_job(stage="AI Views done — re-baking with Seamless Blend (Blender)...", progress=76)
+            _run_rebake_job(model_id, model_folder, cfg, start_progress=76)
+            with JOB_LOCK:
+                if JOB_STATE["status"] == "done":
+                    JOB_STATE["kind"] = "ai_repair"
+                    JOB_STATE["stage"] = "AI Seam Repair complete!"
+                    JOB_STATE["mv_views"] = views_b64
+                    JOB_STATE["mv_overwrite"] = overwrite
+            return
+
+        _set_job(
+            status="done",
+            kind="mv_views",
+            stage=f"Generated {len(saved)} AI view(s)!",
+            progress=100,
+            finished_at=time.time(),
+            model_id=model_id,
+            mv_views=views_b64,
+            mv_overwrite=overwrite,
+            error=None,
+        )
+    except _JobCanceledError as e:
+        _append_log(f"[STUDIO] {e}")
+        _set_job(status="canceled", stage="Canceled", finished_at=time.time(), error=None)
+    except Exception as e:
+        if CANCEL_EVENT.is_set():
+            _set_job(status="canceled", stage="Canceled", finished_at=time.time(), error=None)
+            return
+        _append_log(f"[ERROR] {e}")
+        _set_job(status="error", stage="AI Views failed", finished_at=time.time(), error=str(e))
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _run_rebake_job(model_id: str, folder: Path, cfg: Dict[str, Any], start_progress: int = 25) -> None:
     try:
         front_png = folder / "front.png"
         back_png = folder / "back.png"
@@ -940,7 +1150,7 @@ def _run_rebake_job(model_id: str, folder: Path, cfg: Dict[str, Any]) -> None:
             except Exception:
                 pass
 
-        _set_job(stage="Re-baking atlas & decimation (Blender)...", progress=25)
+        _set_job(stage="Re-baking atlas & decimation (Blender)...", progress=start_progress)
         project_bake(
             input_glb=raw_glb,
             front_path=front_png,
@@ -1282,7 +1492,18 @@ class StudioHandler(BaseHTTPRequestHandler):
             if not fp or not fp.is_file():
                 self._send_json({"error": f"Asset '{key}' not found"}, 404)
                 return
-            dl_name = f"{model_id}_{key}{fp.suffix}" if qs.get("download", ["0"])[0] == "1" else None
+            dl_name = None
+            if qs.get("download", ["0"])[0] == "1":
+                dl_stem = model_id
+                mp = folder / "meta.json"
+                if mp.is_file():
+                    try:
+                        m_name = str(json.loads(mp.read_text(encoding="utf-8")).get("name") or "").strip()
+                        if m_name:
+                            dl_stem = _slugify(m_name)
+                    except Exception:
+                        pass
+                dl_name = f"{dl_stem}_{key}{fp.suffix}"
             self._send_file(fp, cache_control="no-store", download_name=dl_name)
             return
 
@@ -1302,78 +1523,79 @@ class StudioHandler(BaseHTTPRequestHandler):
         if path == "/api/mv-views":
             import tempfile as _tf
 
+            if _is_job_running():
+                self._send_json({"ok": False, "error": "Another job is already running."}, 409)
+                return
             st = get_mv_status()
             if not st["ready"]:
                 self._send_json({"ok": False, "error": st["message"], "status": st}, 400)
                 return
             img_data = body.get("image_data_url")
-            model_id = body.get("model_id")
+            model_id = str(body.get("model_id") or "").strip() or None
             prompt = str(body.get("prompt") or "").strip()
             seed = int(body.get("seed", 42))
             overwrite = bool(body.get("overwrite", False))
-            with _tf.TemporaryDirectory(prefix="triposg_mvreq_") as td:
-                td_p = Path(td)
-                src_path: Optional[Path] = None
-                model_folder: Optional[Path] = None
-                if model_id:
-                    resolved = _resolve_model_entry(str(model_id))
-                    if resolved:
-                        model_folder = resolved[0]
-                        if resolved[1].get("front") and resolved[1]["front"].is_file():
-                            src_path = resolved[1]["front"]
-                if isinstance(img_data, str) and img_data.startswith("data:image/"):
-                    src_path = td_p / "front.png"
-                    _decode_data_url_to_png(img_data, src_path)
-                if not src_path or not src_path.is_file():
-                    self._send_json({"ok": False, "error": "Load or drop a FRONT concept image first."}, 400)
-                    return
+            auto_rebake = bool(body.get("auto_rebake", False))
+
+            tmp_dir = Path(_tf.mkdtemp(prefix="triposg_mvreq_"))
+            src_path: Optional[Path] = None
+            model_folder: Optional[Path] = None
+            rebake_cfg: Optional[Dict[str, Any]] = None
+            if model_id:
+                resolved = _resolve_model_entry(model_id)
+                if resolved:
+                    model_folder = resolved[0]
+                    if resolved[1].get("front") and resolved[1]["front"].is_file():
+                        src_path = resolved[1]["front"]
+                    meta_p = model_folder / "meta.json"
+                    if meta_p.is_file():
+                        try:
+                            rebake_cfg = dict(json.loads(meta_p.read_text(encoding="utf-8")).get("params") or {})
+                        except Exception:
+                            rebake_cfg = {}
+            if isinstance(img_data, str) and img_data.startswith("data:image/"):
+                src_path = tmp_dir / "front.png"
                 try:
-                    if WARM_WORKER.loaded:
-                        WARM_WORKER.unload()
-                    out_mv = td_p / "mv_out"
-                    cmd = [
-                        str(VENV_PY), str(HERE / "mv_views.py"),
-                        "--mode", "generate",
-                        "--input", str(src_path),
-                        "--out-dir", str(out_mv),
-                        "--prompt", prompt,
-                        "--seed", str(seed),
-                    ]
-                    proc = subprocess.run(
-                        cmd,
-                        cwd=str(HERE),
-                        env=_worker_env(),
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                    )
-                    if proc.returncode != 0:
-                        tail = (proc.stderr or proc.stdout or "").strip()[-600:]
-                        self._send_json({"ok": False, "error": f"MV-Adapter failed: {tail}"}, 500)
-                        return
-                    meta: Dict[str, Any] = {}
-                    for ln in (proc.stdout or "").splitlines():
-                        if ln.startswith("MV_RESULT_JSON="):
-                            meta = json.loads(ln[len("MV_RESULT_JSON="):].strip())
-                    saved = {
-                        slot: (out_mv / f"{slot}.png")
-                        for slot in ("back", "left", "right", "top")
-                        if (out_mv / f"{slot}.png").is_file()
-                    }
-                    if not saved:
-                        self._send_json({"ok": False, "error": "No side views generated."}, 500)
-                        return
-                    views_b64: Dict[str, str] = {}
-                    for slot, p_out in saved.items():
-                        views_b64[slot] = "data:image/png;base64," + base64.b64encode(p_out.read_bytes()).decode("ascii")
-                        if model_folder is not None and not str(model_id).startswith("builtin:"):
-                            dst_file = model_folder / f"{slot}.png"
-                            if overwrite or not dst_file.is_file():
-                                shutil.copy2(p_out, dst_file)
-                    self._send_json({"ok": True, "views": views_b64, "backend": meta.get("backend", "mv_adapter"), "device": meta.get("device"), "views_list": sorted(saved.keys())})
+                    _decode_data_url_to_png(img_data, src_path)
                 except Exception as e:
-                    self._send_json({"ok": False, "error": str(e)}, 500)
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+                    self._send_json({"ok": False, "error": f"Invalid front image: {e}"}, 400)
+                    return
+            if not src_path or not src_path.is_file():
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                self._send_json({"ok": False, "error": "Load or drop a FRONT concept image first."}, 400)
+                return
+
+            if isinstance(body.get("rebake_params"), dict) and rebake_cfg is not None:
+                rebake_cfg.update(body["rebake_params"])
+
+            job_kind = "ai_repair" if (auto_rebake and model_folder is not None and (model_folder / "raw_triposg.glb").is_file()) else "mv_views"
+            with JOB_LOCK:
+                if JOB_STATE["status"] == "running":
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+                    self._send_json({"ok": False, "error": "Another job is already running."}, 409)
+                    return
+                CANCEL_EVENT.clear()
+                JOB_STATE.update({
+                    "status": "running",
+                    "kind": job_kind,
+                    "stage": "Queued AI multi-view generation...",
+                    "progress": 3,
+                    "model_id": model_id,
+                    "final_view": "baked" if job_kind == "ai_repair" else None,
+                    "mv_views": None,
+                    "mv_overwrite": overwrite,
+                    "started_at": time.time(),
+                    "finished_at": None,
+                    "error": None,
+                    "logs": [f"[STUDIO] Starting {'AI Seam Repair (MV-Adapter → Seamless Blend)' if job_kind == 'ai_repair' else 'AI Views (MV-Adapter)'} — first run downloads ~7.5 GB weights into .hf_cache."],
+                })
+            threading.Thread(
+                target=_run_mv_views_job,
+                args=(model_id, model_folder, src_path, tmp_dir, prompt, seed, overwrite, auto_rebake, rebake_cfg),
+                daemon=True,
+            ).start()
+            self._send_json({"ok": True, "status": "running", "kind": job_kind, "model_id": model_id}, 202)
             return
 
         if path == "/api/mask-preview":
@@ -2235,6 +2457,9 @@ class StudioHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/rename":
+            if _is_job_running():
+                self._send_json({"error": "Wait for the active job to finish before renaming."}, 409)
+                return
             model_id = str(body.get("model_id") or "")
             new_name = str(body.get("name") or "").strip()
             if not new_name:
@@ -2246,9 +2471,25 @@ class StudioHandler(BaseHTTPRequestHandler):
             if not resolved:
                 self._send_json({"error": "Model not found."}, 404)
                 return
-            folder, _files, _builtin = resolved
-            _update_meta_field(folder, "name", new_name)
-            self._send_json({"ok": True, "model_id": model_id, "name": new_name})
+            folder, _files, builtin = resolved
+            try:
+                _new_folder, new_id, folder_renamed = _rename_model_folder(folder, model_id, new_name, builtin)
+            except PermissionError:
+                self._send_json({
+                    "ok": False,
+                    "error": "Saved name in library, but folder is locked by another app (close Explorer/viewer and retry rename).",
+                }, 409)
+                return
+            except Exception as e:
+                self._send_json({"ok": False, "error": f"Could not rename folder on disk: {e}"}, 500)
+                return
+            self._send_json({
+                "ok": True,
+                "old_model_id": model_id,
+                "model_id": new_id,
+                "name": new_name,
+                "folder_renamed": folder_renamed,
+            })
             return
 
         if path == "/api/delete":

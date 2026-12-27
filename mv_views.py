@@ -306,6 +306,7 @@ def _run_mvadapter_cross_gpu(
         flush=True,
     )
 
+    print("[MV-ADAPTER] Loading SDXL VAE & pipeline (first run downloads ~7.5 GB into .hf_cache)...", flush=True)
     vae = AutoencoderKL.from_pretrained(vae_model, torch_dtype=dtype)
     pipe = MVAdapterI2MVSDXLPipeline.from_pretrained(base_model, vae=vae, torch_dtype=dtype)
     pipe.scheduler = ShiftSNRScheduler.from_scheduler(
@@ -313,6 +314,7 @@ def _run_mvadapter_cross_gpu(
         shift_mode="interpolated",
         shift_scale=8.0,
     )
+    print(f"[MV-ADAPTER] Loading MV-Adapter weights ({adapter_repo})...", flush=True)
     pipe.init_custom_adapter(num_views=num_views)
     pipe.load_custom_adapter(adapter_repo, weight_name="mvadapter_i2mv_sdxl.safetensors")
 
@@ -323,6 +325,7 @@ def _run_mvadapter_cross_gpu(
     except Exception:
         pass
 
+    print(f"[MV-ADAPTER] Moving pipeline to {device} ({dtype_name})...", flush=True)
     if device == "cuda" and 0.0 < vram_gb < 14.0:
         pipe.enable_model_cpu_offload()
         pipe.cond_encoder.to(device=device, dtype=dtype)
@@ -349,21 +352,35 @@ def _run_mvadapter_cross_gpu(
     except Exception:
         generator = torch.Generator().manual_seed(int(seed))
 
+    import inspect as _inspect
+
+    def _on_step(_pipe: Any, step_idx: int, _t: Any, cb_kwargs: Dict[str, Any]) -> Dict[str, Any]:
+        print(f"[MV-ADAPTER] Step {step_idx + 1}/{int(steps)}", flush=True)
+        return cb_kwargs
+
+    pipe_kwargs: Dict[str, Any] = {
+        "height": size,
+        "width": size,
+        "num_inference_steps": int(steps),
+        "guidance_scale": float(guidance_scale),
+        "num_images_per_prompt": num_views,
+        "control_image": control_images,
+        "control_conditioning_scale": 1.0,
+        "reference_image": ref_img,
+        "reference_conditioning_scale": 1.0,
+        "negative_prompt": "watermark, ugly, deformed, noisy, blurry, low contrast, text",
+    }
+    if int(seed) >= 0:
+        pipe_kwargs["generator"] = generator
+    try:
+        if "callback_on_step_end" in _inspect.signature(pipe.__call__).parameters:
+            pipe_kwargs["callback_on_step_end"] = _on_step
+    except Exception:
+        pass
+
+    print(f"[MV-ADAPTER] Generating {num_views} views ({int(steps)} steps at {size}x{size})...", flush=True)
     with torch.inference_mode():
-        images = pipe(
-            prompt,
-            height=size,
-            width=size,
-            num_inference_steps=int(steps),
-            guidance_scale=float(guidance_scale),
-            num_images_per_prompt=num_views,
-            control_image=control_images,
-            control_conditioning_scale=1.0,
-            reference_image=ref_img,
-            reference_conditioning_scale=1.0,
-            negative_prompt="watermark, ugly, deformed, noisy, blurry, low contrast, text",
-            **({"generator": generator} if int(seed) >= 0 else {}),
-        ).images
+        images = pipe(prompt, **pipe_kwargs).images
 
     slot_map = {1: "right", 2: "back", 3: "left"}
     saved: Dict[str, Path] = {}
@@ -372,6 +389,7 @@ def _run_mvadapter_cross_gpu(
             dst = out_p / f"{slot}.png"
             images[idx].convert("RGB").save(dst, format="PNG")
             saved[slot] = dst
+    print(f"[MV-ADAPTER] Saved views: {', '.join(saved.keys())}", flush=True)
 
     del pipe, vae, control_images
     gc.collect()

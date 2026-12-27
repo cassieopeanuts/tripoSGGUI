@@ -1212,8 +1212,38 @@ async function pollJob() {
     } else {
       clearInterval(state.pollTimer);
       setBusy(false);
-      if (j.status === 'done' && j.model_id) {
+      if (j.status === 'done') {
         _scheduleDrawerAutoHide();
+        if (j.kind === 'mv_views') {
+          let loaded = 0;
+          const overwrite = !!j.mv_overwrite;
+          for (const slot of ['back', 'left', 'right', 'top']) {
+            if (j.mv_views?.[slot] && (overwrite || !_slotHasImage(slot))) {
+              state[`${slot}DataUrl`] = j.mv_views[slot];
+              state[`${slot}Cleared`] = false;
+              setSlotPreview(slot, j.mv_views[slot]);
+              loaded++;
+            }
+          }
+          if ($('uv-mode')) {
+            $('uv-mode').value = 'blend';
+            updateBlendViewsWarn();
+          }
+          toast(`Generated ${loaded} AI view(s) — Seamless Blend selected!`, 'ok');
+          if (j.model_id) await refreshModels(j.model_id);
+          return;
+        }
+        if (j.kind === 'ai_repair' && j.model_id) {
+          if ($('uv-mode')) {
+            $('uv-mode').value = 'blend';
+            updateBlendViewsWarn();
+          }
+          state.meshView = 'baked';
+          toast('AI Seam Repair & Seamless Blend complete!', 'ok');
+          await refreshModels(j.model_id);
+          return;
+        }
+        if (!j.model_id) return;
         if (j.kind === 'stage_export') {
           if ($('stage-name')) $('stage-name').value = '';
           toast('Combined stage GLB exported! Scene Name cleared for next export.', 'ok');
@@ -1821,24 +1851,54 @@ $('btn-new-model')?.addEventListener('click', () => startNewModel(true));
 $('btn-stage-banner-new')?.addEventListener('click', () => startNewModel(true));
 $('btn-lib-new')?.addEventListener('click', () => startNewModel(true));
 
+function _applyRenameInState(oldId, newId, savedName) {
+  const rewriteUrls = (obj) => {
+    if (!obj || !obj.urls || newId === oldId) return;
+    const next = {};
+    for (const [k, v] of Object.entries(obj.urls)) {
+      next[k] = typeof v === 'string' ? v.replace(`/api/files/${oldId}/`, `/api/files/${newId}/`) : v;
+    }
+    obj.urls = next;
+  };
+  const entry = state.models.find((x) => x.id === oldId);
+  if (entry) {
+    entry.id = newId;
+    entry.name = savedName;
+    rewriteUrls(entry);
+  }
+  if (state.selectedModel?.id === oldId) {
+    state.selectedModel.id = newId;
+    state.selectedModel.name = savedName;
+    rewriteUrls(state.selectedModel);
+    if ($('model-name')) $('model-name').value = savedName;
+  }
+  if (Array.isArray(state.stageItems)) {
+    for (const it of state.stageItems) {
+      if (it.model_id === oldId) {
+        it.model_id = newId;
+        it.name = savedName;
+      }
+    }
+  }
+}
+
 async function renameSelectedModel(rawName) {
   const m = state.selectedModel;
   if (!m || m.builtin || m.mode === 'stage') return false;
   const nextName = String(rawName || '').trim();
   if (!nextName || nextName === m.name) return false;
-  const res = await apiRenameModel(m.id, nextName);
+  const oldId = m.id;
+  const res = await apiRenameModel(oldId, nextName);
   if (!res.ok) {
     toast(res.data?.error || 'Rename failed', 'err');
     if ($('model-name')) $('model-name').value = m.name;
     return false;
   }
   const savedName = res.data?.name || nextName;
-  m.name = savedName;
-  const entry = state.models.find((x) => x.id === m.id);
-  if (entry) entry.name = savedName;
-  if ($('model-name')) $('model-name').value = savedName;
+  const newId = res.data?.model_id || oldId;
+  _applyRenameInState(oldId, newId, savedName);
   renderLibrary();
-  toast(`Renamed to "${savedName}"`, 'ok');
+  toast(res.data?.folder_renamed ? `Renamed to "${savedName}" (folder: ${newId})` : `Renamed to "${savedName}"`, 'ok');
   return true;
 }
 
@@ -1869,22 +1929,17 @@ function closeRenameModal() {
 }
 async function confirmRenameModal() {
   if (!_renameTarget) return;
-  const targetId = _renameTarget.id;
+  const oldId = _renameTarget.id;
   const nextName = ($('rename-input')?.value || '').trim();
   if (!nextName) { toast('Name cannot be empty', 'err'); return; }
-  const res = await apiRenameModel(targetId, nextName);
+  const res = await apiRenameModel(oldId, nextName);
   if (!res.ok) { toast(res.data.error || 'Rename failed', 'err'); return; }
   const savedName = res.data.name || nextName;
-  _renameTarget.name = savedName;
-  const entry = state.models.find((x) => x.id === targetId);
-  if (entry) entry.name = savedName;
-  if (state.selectedModel?.id === targetId) {
-    state.selectedModel.name = savedName;
-    if ($('model-name')) $('model-name').value = savedName;
-  }
+  const newId = res.data.model_id || oldId;
+  _applyRenameInState(oldId, newId, savedName);
   closeRenameModal();
   renderLibrary();
-  toast(`Renamed to "${savedName}"`, 'ok');
+  toast(res.data?.folder_renamed ? `Renamed to "${savedName}" (folder: ${newId})` : `Renamed to "${savedName}"`, 'ok');
 }
 $('btn-close-rename')?.addEventListener('click', closeRenameModal);
 $('btn-rename-cancel')?.addEventListener('click', closeRenameModal);
@@ -2199,13 +2254,15 @@ $('btn-close-mv')?.addEventListener('click', closeMvModal);
 $('mv-modal')?.addEventListener('click', (e) => { if (e.target === $('mv-modal')) closeMvModal(); });
 $('btn-mv-views')?.addEventListener('click', openMvModal);
 
-async function generateMvViewsIntoSlots(overwrite = false, promptOverride = null, seedOverride = null) {
+async function startMvViewsJob({ overwrite = false, promptOverride = null, seedOverride = null, autoRebake = false }) {
   const payload = {
     image_data_url: state.frontDataUrl || undefined,
     model_id: state.selectedModel?.id || undefined,
     prompt: promptOverride ?? ($('mv-prompt')?.value || $('model-name')?.value || ''),
     seed: seedOverride ?? (parseInt($('mv-seed')?.value || $('gen-seed')?.value || '42', 10) || 42),
     overwrite: !!overwrite,
+    auto_rebake: !!autoRebake,
+    rebake_params: autoRebake ? getFormParams() : undefined,
   };
   const res = await fetch('/api/mv-views', {
     method: 'POST',
@@ -2213,78 +2270,77 @@ async function generateMvViewsIntoSlots(overwrite = false, promptOverride = null
     body: JSON.stringify(payload),
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok || !data.ok) {
-    throw new Error(data.error || 'Multi-view generation failed');
+  if (!res.ok || data.ok === false) {
+    throw new Error(data.error || 'Could not start AI multi-view job');
   }
-  let loaded = 0;
-  for (const slot of ['back', 'left', 'right', 'top']) {
-    if (data.views?.[slot] && (overwrite || !_slotHasImage(slot))) {
-      state[`${slot}DataUrl`] = data.views[slot];
-      state[`${slot}Cleared`] = false;
-      setSlotPreview(slot, data.views[slot]);
-      loaded++;
-    }
-  }
-  return loaded;
+  setBusy(true);
+  $('job-logs')?.classList.remove('hidden');
+  startPolling();
+  return data;
 }
 
 $('btn-mv-run')?.addEventListener('click', async () => {
   const btn = $('btn-mv-run');
   if (!btn) return;
   btn.disabled = true;
-  btn.textContent = 'Generating views...';
   try {
-    const loaded = await generateMvViewsIntoSlots(!!$('mv-overwrite')?.checked);
+    await startMvViewsJob({
+      overwrite: !!$('mv-overwrite')?.checked,
+      autoRebake: false,
+    });
     closeMvModal();
-    if ($('uv-mode')) {
-      $('uv-mode').value = 'blend';
-      updateBlendViewsWarn();
-    }
-    toast(`Generated ${loaded} view(s) — click Re-Bake with Seamless Blend!`, 'ok');
+    toast('AI Views started — watch progress bar & Logs below', 'ok');
   } catch (err) {
     toast(`Multi-view error: ${err.message || err}`, 'err');
   } finally {
     btn.disabled = false;
-    btn.textContent = 'Generate Side / Back Views';
   }
 });
 
-// One-click AI Seam Repair: MV-Adapter views -> Seamless Blend -> Re-Bake
+// One-click AI Seam Repair: async MV-Adapter views -> Seamless Blend -> Re-Bake (with live progress bar & logs!)
 $('btn-ai-repair-seams')?.addEventListener('click', async () => {
   if (!_slotHasImage('front')) {
     toast('Load or drop a FRONT concept image first!', 'err');
     return;
   }
+  if (state.jobRunning) {
+    toast('Wait or cancel the active job first', 'err');
+    return;
+  }
   const btn = $('btn-ai-repair-seams');
-  const prevLabel = btn?.textContent || 'AI Repair Seams';
-  if (btn) { btn.disabled = true; btn.textContent = 'Checking AI Views...'; }
+  if (btn) btn.disabled = true;
   try {
     const stRes = await fetch('/api/mv-status');
     const st = await stRes.json().catch(() => ({}));
     state.mvReady = !!st.ready;
     if (!st.ready) {
-      if (btn) { btn.textContent = prevLabel; btn.disabled = false; }
       openMvModal();
       return;
     }
-    if (btn) btn.textContent = 'Generating AI Views...';
-    const loaded = await generateMvViewsIntoSlots(false, $('model-name')?.value || '');
-    if ($('uv-mode')) {
-      $('uv-mode').value = 'blend';
-      updateBlendViewsWarn();
+    const willRebake = !!state.selectedModel?.has_raw;
+    if (state.selectedModel && !state.selectedModel.builtin) {
+      const pendingName = ($('model-name')?.value || '').trim();
+      if (pendingName && pendingName !== state.selectedModel.name) {
+        await renameSelectedModel(pendingName);
+      }
     }
-    if (state.selectedModel?.has_raw) {
-      toast(`Added ${loaded} AI view(s) — re-baking with Seamless Blend...`, 'ok');
-      if (btn) btn.textContent = prevLabel;
-      await handleRebake();
-    } else {
-      toast(`Added ${loaded} AI view(s) with Seamless Blend selected!`, 'ok');
-    }
+    await startMvViewsJob({
+      overwrite: false,
+      promptOverride: $('model-name')?.value || '',
+      seedOverride: parseInt($('gen-seed')?.value || '42', 10) || 42,
+      autoRebake: willRebake,
+    });
+    toast(
+      willRebake
+        ? 'AI Seam Repair running — watch progress bar & Logs below!'
+        : 'AI Views running — watch progress bar & Logs below!',
+      'ok',
+    );
   } catch (err) {
+    setBusy(false);
     toast(`AI Repair failed: ${err.message || err}`, 'err');
   } finally {
     if (btn) {
-      btn.textContent = prevLabel;
       btn.disabled = state.jobRunning || !state.selectedModel || state.selectedModel.mode === 'stage' || !(state.selectedModel.has_front || state.selectedModel.has_raw);
     }
   }
