@@ -62,18 +62,23 @@ class TestStudioConfigAndPresets(unittest.TestCase):
                 self.assertEqual(server._load_rig_presets(), [])
 
     def test_doctor_exposes_unirig_ready_and_mv_ready(self):
-        fake_proc = mock.Mock(returncode=0, stdout=json.dumps({"active_device": "cpu"}), stderr="")
-        with mock.patch.object(server.subprocess, "run", return_value=fake_proc):
-            with mock.patch.object(server, "get_mv_status", return_value={"ready": False}):
-                with mock.patch.dict(os.environ, {}, clear=False):
-                    os.environ.pop("TRIPOSG_UNIRIG_CMD", None)
-                    d1 = server._get_doctor(force=True)
-                    self.assertFalse(d1["unirig_ready"])
-                    self.assertFalse(d1["mv_ready"])
+        import studio_config
 
-                with mock.patch.dict(os.environ, {"TRIPOSG_UNIRIG_CMD": "python unirig.py"}, clear=False):
-                    d2 = server._get_doctor(force=True)
-                    self.assertTrue(d2["unirig_ready"])
+        fake_proc = mock.Mock(returncode=0, stdout=json.dumps({"active_device": "cpu"}), stderr="")
+        with tempfile.TemporaryDirectory() as td:
+            fake_cache = Path(td) / ".triposg_doctor_cache.json"
+            with mock.patch.object(studio_config, "DOCTOR_DISK_CACHE_PATH", fake_cache):
+                with mock.patch.object(server.subprocess, "run", return_value=fake_proc):
+                    with mock.patch.object(server, "get_mv_status", return_value={"ready": False}):
+                        with mock.patch.dict(os.environ, {}, clear=False):
+                            os.environ.pop("TRIPOSG_UNIRIG_CMD", None)
+                            d1 = server._get_doctor(force=True)
+                            self.assertFalse(d1["unirig_ready"])
+                            self.assertFalse(d1["mv_ready"])
+
+                        with mock.patch.dict(os.environ, {"TRIPOSG_UNIRIG_CMD": "python unirig.py"}, clear=False):
+                            d2 = server._get_doctor(force=True)
+                            self.assertTrue(d2["unirig_ready"])
 
     def test_server_no_undefined_mv_helpers(self):
         import ast
@@ -164,6 +169,90 @@ class TestStudioConfigAndPresets(unittest.TestCase):
         worker_src = (Path(server.HERE) / "worker.py").read_text(encoding="utf-8")
         self.assertIn("from baker import _extract_fg_mask", worker_src)
         self.assertIn('new_session("u2net")', worker_src)
+
+    def test_studio_config_disk_doctor_and_builtin_presets(self):
+        import studio_config
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            cache_p = td_p / ".triposg_doctor_cache.json"
+            with mock.patch.object(studio_config, "DOCTOR_DISK_CACHE_PATH", cache_p):
+                studio_config.save_disk_doctor_cache(td_p / "py", "xpu", td_p / "w", {"ready": True, "active_device": "xpu"})
+                got = studio_config.load_disk_doctor_cache(td_p / "py", "xpu", td_p / "w")
+                self.assertIsNotNone(got)
+                self.assertEqual(got["active_device"], "xpu")
+                # Key mismatch must miss cache
+                self.assertIsNone(studio_config.load_disk_doctor_cache(td_p / "py", "cuda", td_p / "w"))
+        self.assertGreaterEqual(len(studio_config.BUILTIN_RIG_PRESETS), 5)
+        for bp in studio_config.BUILTIN_RIG_PRESETS:
+            self.assertTrue(bp["id"].startswith("builtin_"))
+            self.assertIn(bp["base_preset"], server.RIG_PRESETS)
+
+    def test_baker_side_alignment_and_mirror_contract(self):
+        import numpy as np
+        from PIL import Image
+        import baker
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            arr = np.full((128, 128, 3), 255, dtype=np.uint8)
+            arr[20:108, 35:93] = (200, 100, 40)
+            f_p = td_p / "f.png"
+            s_ok = td_p / "s_ok.png"
+            s_bad = td_p / "s_bad.png"
+            Image.fromarray(arr).save(f_p)
+            Image.fromarray(arr).save(s_ok)
+            bad = np.full((128, 128, 3), 255, dtype=np.uint8)
+            bad[5:45, 50:80] = (200, 100, 40)
+            Image.fromarray(bad).save(s_bad)
+            self.assertTrue(baker._check_side_alignment(f_p, s_ok, "left")["ok"])
+            self.assertFalse(baker._check_side_alignment(f_p, s_bad, "right")["ok"])
+
+    def test_exporter_replace_glb_albedo_png_and_godot_bonemap(self):
+        import io
+        import struct
+        from PIL import Image
+        import exporter
+
+        buf1 = io.BytesIO()
+        Image.new("RGB", (8, 8), (10, 20, 30)).save(buf1, format="PNG")
+        png1 = buf1.getvalue()
+        buf2 = io.BytesIO()
+        Image.new("RGB", (16, 16), (220, 80, 40)).save(buf2, format="PNG")
+        png2 = buf2.getvalue()
+
+        pad1 = (4 - (len(png1) % 4)) % 4
+        bin_data = png1 + (b"\x00" * pad1)
+        gltf = {
+            "asset": {"version": "2.0"},
+            "buffers": [{"byteLength": len(bin_data)}],
+            "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": len(png1)}],
+            "images": [{"bufferView": 0, "mimeType": "image/png"}],
+            "textures": [{"source": 0}],
+            "materials": [{"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}],
+        }
+        jb = json.dumps(gltf, separators=(",", ":")).encode("utf-8")
+        jb += b" " * ((4 - (len(jb) % 4)) % 4)
+        total = 12 + 8 + len(jb) + 8 + len(bin_data)
+        glb_bytes = struct.pack("<III", 0x46546C67, 2, total) + struct.pack("<II", len(jb), 0x4E4F534A) + jb + struct.pack("<II", len(bin_data), 0x004E4942) + bin_data
+
+        with tempfile.TemporaryDirectory() as td:
+            gp = Path(td) / "test.glb"
+            gp.write_bytes(glb_bytes)
+            ok = exporter.replace_glb_albedo_png(gp, png2)
+            self.assertTrue(ok)
+            self.assertIn(png2, gp.read_bytes())
+
+        tres = exporter._build_godot_bonemap_tres(["Root", "Hips", "Spine", "Head"])
+        self.assertIn("SkeletonProfileHumanoid", tres)
+        self.assertIn('bone_map/Hips = &"Hips"', tres)
+
+    def test_mv_quality_presets(self):
+        import mv_views
+
+        self.assertEqual(mv_views.QUALITY_STEPS["fast"], 16)
+        self.assertEqual(mv_views.QUALITY_STEPS["balanced"], 20)
+        self.assertEqual(mv_views.QUALITY_STEPS["quality"], 28)
 
 
 if __name__ == "__main__":

@@ -129,10 +129,13 @@ function setStageMode(on) {
   if (libHint) libHint.textContent = state.stageMode ? 'Stage Mode: click a card to ADD to scene' : 'Click to inspect';
   $('single-sidebar-panels')?.classList.toggle('hidden', state.stageMode);
   $('stage-sidebar-panels')?.classList.toggle('hidden', !state.stageMode);
+  document.querySelector('.workspace')?.classList.toggle('is-stage', state.stageMode);
 
   // Viewport toolbar switch
   $('mesh-mode-group')?.classList.toggle('hidden', state.stageMode);
   $('btn-rig-guide')?.classList.toggle('hidden', state.stageMode);
+  $('btn-paint3d')?.classList.toggle('hidden', state.stageMode);
+  if (state.stageMode) $('paint3d-hud')?.classList.add('hidden');
   $('vp-channel')?.classList.toggle('hidden', state.stageMode);
   $('btn-autospin')?.classList.toggle('hidden', state.stageMode);
   $('stage-toolbar')?.classList.toggle('hidden', !state.stageMode);
@@ -140,6 +143,7 @@ function setStageMode(on) {
     _stageHooks.onEnterStage();
     $('rig-toolbar')?.classList.add('hidden');
     $('rig-guide-hud')?.classList.add('hidden');
+    $('poly-budget-pill')?.classList.add('hidden');
     modelGroup.visible = false;
     if (state.skeletonHelper) state.skeletonHelper.visible = false;
     stageGroup.visible = true;

@@ -108,6 +108,20 @@ def _empty_cache(device: str) -> None:
         pass
 
 
+def _sync_device(device: str) -> None:
+    import torch
+
+    try:
+        if device == "cuda" and torch.cuda.is_available():
+            torch.cuda.synchronize()
+        elif device == "xpu" and hasattr(torch, "xpu") and torch.xpu.is_available():
+            torch.xpu.synchronize()
+        elif device == "mps" and hasattr(torch, "mps") and hasattr(torch.mps, "synchronize"):
+            torch.mps.synchronize()
+    except Exception:
+        pass
+
+
 def _ensure_mvadapter_stubs() -> None:
     """Stub unused optional CUDA/plotting imports pulled eagerly by mvadapter.utils.__init__.py.
 
@@ -237,9 +251,10 @@ def slice_mvadapter_grid(grid_path: Path, out_dir: Path, num_views: int = 6) -> 
         raise ValueError(f"MV-Adapter output image too narrow ({w}x{h}) for {num_views} views.")
 
     if num_views == 6:
-        mapping = {"right": 2, "back": 3, "left": 4}
+        # Match Blender right-hand rule (+X left cam has nose on LEFT edge, -X right cam on RIGHT edge)
+        mapping = {"left": 2, "back": 3, "right": 4}
     elif num_views == 4:
-        mapping = {"right": 1, "back": 2, "left": 3}
+        mapping = {"left": 1, "back": 2, "right": 3}
     else:
         raise ValueError(f"Unsupported MV-Adapter view count: {num_views}")
 
@@ -251,6 +266,89 @@ def slice_mvadapter_grid(grid_path: Path, out_dir: Path, num_views: int = 6) -> 
         crop.save(dst, format="PNG")
         saved[slot] = dst
     return saved
+
+
+def _load_custom_adapter_low_mem(
+    pipe: Any,
+    adapter_repo: str,
+    weight_name: str,
+    dtype: Any,
+    model_file_override: Optional[Path] = None,
+) -> int:
+    """Stream safetensors adapter weights sequentially from disk without mmap.
+
+    Prevents Windows `OSError: [Errno 1455] The paging file is too small` caused by
+    `safetensors.safe_open()` memory-mapping the full 3.4 GB F32 file alongside an
+    already-committed SDXL pipeline, and avoids allocating a duplicate 3.4 GB state_dict.
+    """
+    import struct
+    import torch
+
+    if model_file_override is not None:
+        model_file = str(model_file_override)
+    else:
+        from huggingface_hub import hf_hub_download
+
+        model_file = hf_hub_download(repo_id=adapter_repo, filename=weight_name)
+
+    st_dtypes = {
+        "F32": torch.float32,
+        "F16": torch.float16,
+        "BF16": torch.bfloat16,
+        "I64": torch.int64,
+        "I32": torch.int32,
+        "I16": torch.int16,
+        "I8": torch.int8,
+        "U8": torch.uint8,
+        "BOOL": torch.bool,
+    }
+
+    # Cast newly initialized adapter layers to target dtype BEFORE loading (halves CPU RAM)
+    if getattr(pipe, "unet", None) is not None:
+        pipe.unet.to(dtype=dtype)
+    if getattr(pipe, "cond_encoder", None) is not None:
+        pipe.cond_encoder.to(dtype=dtype)
+
+    targets: Dict[str, List[Any]] = {}
+    for mod in (getattr(pipe, "unet", None), getattr(pipe, "cond_encoder", None)):
+        if mod is None:
+            continue
+        for k, p in mod.named_parameters():
+            targets.setdefault(k, []).append(p)
+        for k, b in mod.named_buffers():
+            targets.setdefault(k, []).append(b)
+
+    with open(model_file, "rb") as f:
+        header_len = struct.unpack("<Q", f.read(8))[0]
+        header = json.loads(f.read(header_len).decode("utf-8"))
+        data_start = 8 + header_len
+        header.pop("__metadata__", None)
+
+        # Sort by file offset for sequential disk reads (huge win on HDDs)
+        entries = sorted(header.items(), key=lambda kv: kv[1]["data_offsets"][0])
+        loaded = 0
+        with torch.no_grad():
+            for key, meta in entries:
+                dsts = targets.get(key)
+                if not dsts:
+                    continue
+                t_dtype = st_dtypes.get(meta.get("dtype", ""))
+                if t_dtype is None:
+                    continue
+                start, end = meta["data_offsets"]
+                nbytes = int(end) - int(start)
+                if nbytes <= 0:
+                    continue
+                f.seek(data_start + int(start))
+                raw = f.read(nbytes)
+                if len(raw) != nbytes:
+                    raise IOError(f"Short read for adapter tensor {key}: got {len(raw)}/{nbytes} bytes")
+                tensor = torch.frombuffer(bytearray(raw), dtype=t_dtype).reshape(tuple(meta["shape"]))
+                for dst in dsts:
+                    dst.copy_(tensor.to(dtype=dst.dtype) if tensor.dtype != dst.dtype else tensor)
+                del raw, tensor
+                loaded += 1
+    return loaded
 
 
 def _run_mvadapter_cross_gpu(
@@ -278,7 +376,11 @@ def _run_mvadapter_cross_gpu(
     else:
         if device == "mps" and 0.0 < vram_gb <= 16.0:
             size = 512
-        elif device in ("cuda", "xpu") and 0.0 < vram_gb < 11.0:
+        elif device == "xpu" and 0.0 < vram_gb < 14.0:
+            # 768x768 x 4 views x CFG spikes >12 GB VRAM on Arc B580 & spills into
+            # slow PCIe Shared GPU Memory; 512x512 stays inside dedicated VRAM (~4-6x faster).
+            size = 512
+        elif device == "cuda" and 0.0 < vram_gb < 11.0:
             size = 512
         else:
             size = 768
@@ -329,11 +431,6 @@ def _run_mvadapter_cross_gpu(
         shift_mode="interpolated",
         shift_scale=8.0,
     )
-    print(f"[MV-ADAPTER] Loading MV-Adapter weights ({adapter_repo})...", flush=True)
-    pipe.init_custom_adapter(num_views=num_views)
-    pipe.load_custom_adapter(adapter_repo, weight_name="mvadapter_i2mv_sdxl.safetensors")
-    gc.collect()
-
     # IMPORTANT: NEVER call pipe.enable_attention_slicing() here — it replaces
     # MV-Adapter's custom cross-view attention processors and destroys reference conditioning!
     # Also avoid pipe.vae.enable_tiling() (very slow/hang-prone on XPU); we free the UNet
@@ -344,11 +441,11 @@ def _run_mvadapter_cross_gpu(
     eff_prompt = f"{prompt.strip()}, high quality" if prompt and prompt.strip() else "high quality"
     neg_prompt = "watermark, ugly, deformed, noisy, blurry, low contrast"
 
-    # Pre-encode prompts and free ~1.7 GB text encoders before moving UNet to GPU
-    # (critical to stay inside 12 GB VRAM on Intel Arc B580 / RTX 3060 / 4070).
+    # Pre-encode prompts and free ~1.7 GB text encoders BEFORE allocating/loading the
+    # 3.4 GB MV-Adapter weights — keeps peak CPU commit & GPU VRAM comfortably low.
     prompt_embeds_kwargs: Dict[str, Any] = {}
     try:
-        print(f"[MV-ADAPTER] Encoding prompt & freeing text encoders (~1.7 GB VRAM)...", flush=True)
+        print(f"[MV-ADAPTER] Encoding prompt & freeing text encoders (~1.7 GB RAM/VRAM)...", flush=True)
         if getattr(pipe, "text_encoder", None) is not None:
             pipe.text_encoder.to(device=device, dtype=dtype)
         if getattr(pipe, "text_encoder_2", None) is not None:
@@ -373,6 +470,18 @@ def _run_mvadapter_cross_gpu(
         _empty_cache(device)
     except Exception as enc_err:
         print(f"[MV-ADAPTER] Prompt pre-encode skipped ({enc_err}); keeping text encoders loaded.", flush=True)
+
+    print(f"[MV-ADAPTER] Loading MV-Adapter weights ({adapter_repo}, streaming non-mmap)...", flush=True)
+    pipe.init_custom_adapter(num_views=num_views)
+    try:
+        n_loaded = _load_custom_adapter_low_mem(
+            pipe, adapter_repo, "mvadapter_i2mv_sdxl.safetensors", dtype=dtype
+        )
+        print(f"[MV-ADAPTER] Loaded {n_loaded} adapter tensors in {dtype_name} (0 mmap).", flush=True)
+    except Exception as stream_err:
+        print(f"[MV-ADAPTER] Streaming loader fallback ({stream_err}); using load_custom_adapter...", flush=True)
+        pipe.load_custom_adapter(adapter_repo, weight_name="mvadapter_i2mv_sdxl.safetensors")
+    gc.collect()
 
     if device == "cuda" and 0.0 < vram_gb < 10.0:
         print(f"[MV-ADAPTER] Enabling model CPU offload for {vram_gb:.1f} GB CUDA...", flush=True)
@@ -414,9 +523,19 @@ def _run_mvadapter_cross_gpu(
         generator = torch.Generator().manual_seed(int(seed))
 
     import inspect as _inspect
+    import time as _time
+
+    _diff_t0 = _time.perf_counter()
 
     def _on_step(_pipe: Any, step_idx: int, _t: Any, cb_kwargs: Dict[str, Any]) -> Dict[str, Any]:
-        print(f"\n[MV-ADAPTER] Step {step_idx + 1}/{int(steps)}", flush=True)
+        # Synchronize GPU per step so async backends (Intel XPU / CUDA) report REAL progress
+        # & ETA instead of queuing all 20 steps in ~1s and freezing silently on "20/20".
+        _sync_device(device)
+        done = step_idx + 1
+        tot = max(1, int(steps))
+        elapsed = _time.perf_counter() - _diff_t0
+        eta = max(0.0, (elapsed / done) * (tot - done))
+        print(f"[MV-ADAPTER] Step {done}/{tot} ({elapsed:.1f}s elapsed, ~{eta:.0f}s left)", flush=True)
         return cb_kwargs
 
     pipe_kwargs: Dict[str, Any] = {
@@ -446,10 +565,19 @@ def _run_mvadapter_cross_gpu(
 
     print(f"[MV-ADAPTER] Generating {num_views} views ({int(steps)} steps at {size}x{size})...", flush=True)
     pipe_kwargs["output_type"] = "latent"
+    _diff_t0 = _time.perf_counter()
     with torch.inference_mode():
         latents = pipe(**pipe_kwargs).images
+    _sync_device(device)
+    _diff_dt = _time.perf_counter() - _diff_t0
 
-    # Free UNet + adapter (~8 GB VRAM) BEFORE VAE decode so decoding 768x768 views
+    decode_device = "cpu" if device == "xpu" else device
+    print(
+        f"[MV-ADAPTER] Diffusion complete ({_diff_dt:.1f}s) — freeing UNet & moving VAE to {decode_device}...",
+        flush=True,
+    )
+
+    # Free UNet + adapter (~8 GB VRAM) BEFORE VAE decode so decoding views
     # never overflows 12 GB VRAM or stalls on XPU/CUDA/MPS.
     vae_mod = pipe.vae
     scaling = float(getattr(vae_mod.config, "scaling_factor", 0.13025))
@@ -467,7 +595,6 @@ def _run_mvadapter_cross_gpu(
 
     # Move VAE to CPU fp32 on Intel XPU to avoid known LevelZero/oneDNN VAE decode hangs
     # (takes ~6-12s for 3 views on CPU with zero VRAM usage and exact quality).
-    decode_device = "cpu" if device == "xpu" else device
     decode_dtype = torch.float32 if decode_device == "cpu" else vae_mod.dtype
     try:
         vae_mod = vae_mod.to(device=decode_device, dtype=decode_dtype)
@@ -475,7 +602,10 @@ def _run_mvadapter_cross_gpu(
         decode_device = device
         decode_dtype = vae_mod.dtype
 
-    slot_map = {1: "right", 2: "back", 3: "left"}
+    # Match Blender right-hand rule in baker.py:
+    # idx 1 (az=90) renders nose on LEFT edge -> Blender +X ("left")
+    # idx 3 (az=270) renders nose on RIGHT edge -> Blender -X ("right")
+    slot_map = {1: "left", 2: "back", 3: "right"}
     saved: Dict[str, Path] = {}
     print(f"[MV-ADAPTER] Decoding {len(slot_map)} views on {decode_device} ({str(decode_dtype).replace('torch.', '')})...", flush=True)
     with torch.inference_mode():
@@ -507,19 +637,31 @@ def _run_mvadapter_cross_gpu(
     }
 
 
+QUALITY_STEPS: Dict[str, int] = {
+    "fast": 16,
+    "balanced": 20,
+    "quality": 28,
+}
+
+
 def generate_side_views(
     front_path: Path,
     out_dir: Path,
     prompt: str = "",
     seed: int = 42,
     steps: Optional[int] = None,
+    quality: Optional[str] = None,
     resolution: Optional[int] = None,
     device: str = "auto",
 ) -> Tuple[Dict[str, Path], Dict[str, Any]]:
-    if steps is None:
-        env_steps = os.environ.get("TRIPOSG_MV_STEPS", "").strip()
-        steps = int(env_steps) if env_steps.isdigit() else 20
     """Generate consistent back/left/right side views from a single front image on any GPU."""
+    if steps is None:
+        q_key = str(quality or "").strip().lower()
+        if q_key in QUALITY_STEPS:
+            steps = QUALITY_STEPS[q_key]
+        else:
+            env_steps = os.environ.get("TRIPOSG_MV_STEPS", "").strip()
+            steps = int(env_steps) if env_steps.isdigit() else QUALITY_STEPS["balanced"]
     front_p = Path(front_path).resolve()
     out_p = Path(out_dir).resolve()
     if not front_p.is_file():
@@ -566,6 +708,7 @@ def main() -> None:
     parser.add_argument("--prompt", default="")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--steps", type=int, default=None)
+    parser.add_argument("--quality", choices=["fast", "balanced", "quality"], default=None)
     parser.add_argument("--resolution", type=int, default=None)
     parser.add_argument("--device", choices=["auto", "cuda", "xpu", "mps", "cpu"], default="auto")
     args = parser.parse_args()
@@ -583,6 +726,7 @@ def main() -> None:
         prompt=args.prompt,
         seed=args.seed,
         steps=args.steps,
+        quality=args.quality,
         resolution=args.resolution,
         device=args.device,
     )

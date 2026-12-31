@@ -7,8 +7,13 @@ import {
   apiUnloadGpu, apiOpenFolder, apiRenameModel, apiDeleteModel,
   apiGetStorage, apiSetStorage, apiBrowseStorage,
   apiListRigPresets, apiSaveRigPreset, apiDeleteRigPreset,
+  apiGetSettings, apiSaveSettings, apiCleanCache,
+  apiListAnimLibrary, apiImportAnimLibrary,
 } from './api.js';
 import { attachHelpBadges, initGuideModal } from './help.js';
+import { RIG_BLUEPRINTS, renderRigBlueprintSvg } from './rig_preview.js';
+import { initTexPaint, loadAtlasIntoPaintCanvas } from './tex_paint.js';
+import { initPaint3D, isPaint3DActive, setPaint3DVisible } from './paint3d.js';
 import {
   canvas, renderer, scene, camera, controls,
   LIGHT_PRESETS, pointLight, modelGroup, loader,
@@ -78,6 +83,7 @@ function loadGlbUrl(url, isPs1 = false) {
       modelGroup.updateMatrixWorld(true);
       state.meshVerts = extractMeshVerts(root);
       if (state.showRigGuide) updateRigGuide();
+      updateRigBlueprintCard();
       if (state.vpChannel && state.vpChannel !== 'pbr') applyViewportChannel(state.vpChannel);
 
       // Capture rest pose for procedural rig preview & optional SkeletonHelper
@@ -105,7 +111,7 @@ function loadGlbUrl(url, isPs1 = false) {
       if (boneNames.length > 0 || gltfClips.length > 0) {
         if (boneNames.length > 0) {
           const helper = new THREE.SkeletonHelper(root);
-          helper.visible = state.showSkeleton && !state.stageMode;
+          helper.visible = state.showSkeleton && !state.stageMode && !state.showRigGuide;
           if (helper.material) {
             helper.material.depthTest = false;
             helper.material.transparent = true;
@@ -357,7 +363,7 @@ function animate() {
     if (stEl) stEl.textContent = `${curT.toFixed(1)}s`;
   } else {
     if (state.autoSpin && state.currentRoot) {
-      modelGroup.rotation.y += dt * 0.45;
+      modelGroup.rotation.y += dt * 0.18;
     }
     if (state.mixer && state.activeAction) {
       if (state.animPlaying) {
@@ -480,13 +486,23 @@ function wireDropzone(slot) {
     if (inp.files && inp.files[0]) readImageFile(inp.files[0], slot);
     inp.value = '';
   });
-  dz.addEventListener('dragover', (e) => {
+  dz.addEventListener('dragenter', (e) => {
     e.preventDefault();
+    e.stopPropagation();
     dz.classList.add('dragover');
   });
-  dz.addEventListener('dragleave', () => dz.classList.remove('dragover'));
+  dz.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    dz.classList.add('dragover');
+  });
+  dz.addEventListener('dragleave', (e) => {
+    e.stopPropagation();
+    dz.classList.remove('dragover');
+  });
   dz.addEventListener('drop', (e) => {
     e.preventDefault();
+    e.stopPropagation();
     dz.classList.remove('dragover');
     if (e.dataTransfer?.files?.[0]) readImageFile(e.dataTransfer.files[0], slot);
   });
@@ -515,6 +531,20 @@ function syncClipsForPreset(preset, updateChecks = false) {
   const support = {
     Idle: !isHand,
     Attack: !isHand && !isHead && !isProp,
+    Heavy_Attack: !isHand && !isHead && !isProp && preset !== 'quadruped' && preset !== 'arachnid' && preset !== 'serpent' && preset !== 'avian',
+    Block: !isHand && !isHead && !isProp && preset !== 'quadruped' && preset !== 'arachnid' && preset !== 'serpent' && preset !== 'avian',
+    Cast_Spell: !isHand && !isHead && !isProp && preset !== 'quadruped' && preset !== 'arachnid' && preset !== 'serpent' && preset !== 'avian',
+    Wave: !isHand && !isHead && !isProp && preset !== 'quadruped' && preset !== 'arachnid' && preset !== 'serpent' && preset !== 'avian',
+    Interact: !isHand && !isHead && !isProp && preset !== 'quadruped' && preset !== 'arachnid' && preset !== 'serpent' && preset !== 'avian',
+    Zombie_Walk: ['biped', 'creature_tail', 'humanoid_wings'].includes(preset),
+    Crouch_Walk: ['biped', 'creature_tail', 'humanoid_wings'].includes(preset),
+    Dance: ['biped', 'creature_tail', 'humanoid_wings'].includes(preset),
+    Sit: ['biped', 'creature_tail', 'humanoid_wings'].includes(preset),
+    Dodge_Roll: ['biped', 'creature_tail', 'humanoid_wings', 'quadruped'].includes(preset),
+    Crouch: ['biped', 'creature_tail', 'humanoid_wings', 'quadruped'].includes(preset),
+    Sneak: ['biped', 'creature_tail', 'humanoid_wings', 'quadruped'].includes(preset),
+    Swim: ['biped', 'creature_tail', 'humanoid_wings', 'quadruped'].includes(preset),
+    Roar: ['biped', 'creature_tail', 'humanoid_wings', 'quadruped'].includes(preset),
     Hit: !isHand && !isProp,
     Death: !isHand && !isHead && !isProp,
     Float_Spin: !isHand,
@@ -755,6 +785,7 @@ function getFormParams() {
     front_axis: $('front-axis').value,
     bg_remove: $('bg-remove').value,
     optimize: $('opt-optimize').checked,
+    mirror_side: state.prefs?.mirror_side !== false,
   };
 }
 
@@ -820,6 +851,7 @@ function populateFormFromModel(m) {
     : {};
   syncClipsForPreset(activeBaseRigPreset(), false);
   $('btn-rig-preset-del')?.classList.add('hidden');
+  updateRigBlueprintCard();
   updateBlendViewsWarn();
   updateUnirigWarn();
   applyPreset(inferredMode, false);
@@ -845,6 +877,7 @@ function updateTopbarForModel(m) {
   const editForm = $('single-edit-form');
   if (!m) {
     $('model-stats-pill').textContent = state.frontDataUrl ? 'New model ready' : 'New model';
+    $('poly-budget-pill')?.classList.add('hidden');
     $('btn-view-atlas').disabled = true;
     if ($('btn-export-pack')) $('btn-export-pack').disabled = true;
     $('btn-download-glb').disabled = true;
@@ -867,6 +900,18 @@ function updateTopbarForModel(m) {
   const clipCnt = Array.isArray(st.animations) ? st.animations.length : 0;
   const clipPart = clipCnt > 0 ? ` • ${clipCnt} clip${clipCnt === 1 ? '' : 's'}` : '';
   $('model-stats-pill').textContent = `${(st.triangles || 0).toLocaleString()} tris${bonePart}${clipPart} • ${fmtBytes(st.bytes)} • ${st.height_m || '?'} m`;
+  const bud = $('poly-budget-pill');
+  if (bud) {
+    const t = st.triangles || 0;
+    if (t > 0) {
+      bud.classList.remove('hidden', 'is-mobile', 'is-pc', 'is-hero');
+      if (t <= 4500) { bud.textContent = 'Mobile'; bud.classList.add('is-mobile'); }
+      else if (t <= 12500) { bud.textContent = 'PC'; bud.classList.add('is-pc'); }
+      else { bud.textContent = 'Hero'; bud.classList.add('is-hero'); }
+    } else {
+      bud.classList.add('hidden');
+    }
+  }
   $('btn-view-atlas').disabled = !m.has_atlas;
   if ($('btn-export-pack')) $('btn-export-pack').disabled = !(m.has_baked || m.has_rigged || m.has_animated || m.has_raw);
   $('btn-download-glb').disabled = !(m.has_baked || m.has_rigged || m.has_animated || m.has_raw);
@@ -920,6 +965,7 @@ function startNewModel(focusName = true) {
     setSlotPreview(s, null);
   }
   if (state.showRigGuide) setRigGuideVisible(false);
+  if (isPaint3DActive()) setPaint3DVisible(false);
   clearWeightHeatmap();
   clearViewportModel();
   $('vp-empty')?.classList.remove('hidden');
@@ -1351,7 +1397,8 @@ async function handleGenerate() {
     animate: {
       clips,
       in_place: $('opt-anim-inplace').checked,
-      external_data_url: autoAnimate ? (state.extAnimDataUrl || null) : null,
+      anim_library_rel: autoAnimate ? (state.extAnimLibRel || null) : null,
+      external_data_url: autoAnimate && !state.extAnimLibRel ? (state.extAnimDataUrl || null) : null,
       external_filename: autoAnimate ? (state.extAnimName || null) : null,
     },
   };
@@ -1443,7 +1490,7 @@ async function handleRig(autoAnimate = false) {
 async function handleAnimate() {
   if (!state.selectedModel?.has_rigged) return;
   const clips = Array.from(document.querySelectorAll('#anim-clips-grid input:checked')).map((el) => el.value);
-  if (!clips.length && !state.extAnimDataUrl) {
+  if (!clips.length && !state.extAnimDataUrl && !state.extAnimLibRel) {
     toast('Select at least one clip or attach a .glb/.fbx file!', 'err');
     return;
   }
@@ -1451,7 +1498,8 @@ async function handleAnimate() {
     model_id: state.selectedModel.id,
     clips,
     in_place: $('opt-anim-inplace').checked,
-    external_data_url: state.extAnimDataUrl || null,
+    anim_library_rel: state.extAnimLibRel || null,
+    external_data_url: !state.extAnimLibRel ? (state.extAnimDataUrl || null) : null,
     external_filename: state.extAnimName || null,
   };
   setBusy(true);
@@ -1528,14 +1576,67 @@ document.querySelectorAll('#pose-mode-group .seg-btn').forEach((b) => {
 $('btn-skeleton').addEventListener('click', () => {
   state.showSkeleton = !state.showSkeleton;
   $('btn-skeleton').classList.toggle('active', state.showSkeleton);
-  if (state.skeletonHelper) state.skeletonHelper.visible = state.showSkeleton;
+  if (state.skeletonHelper) state.skeletonHelper.visible = state.showSkeleton && !state.showRigGuide;
 });
 
 $('btn-rig-guide')?.addEventListener('click', () => {
+  if (isPaint3DActive()) setPaint3DVisible(false);
   setRigGuideVisible(!state.showRigGuide);
 });
 
 $('uv-mode')?.addEventListener('change', updateBlendViewsWarn);
+function updateRigBlueprintCard() {
+  const wrap = $('rbp-svg-wrap');
+  const titleEl = $('rbp-title');
+  const hintEl = $('rbp-hint');
+  const btn = $('btn-rbp-place3d');
+  if (!wrap || !titleEl || !hintEl) return;
+  const { basePreset, custom } = resolveRigPreset($('rig-preset')?.value || 'biped');
+  const bp = RIG_BLUEPRINTS[basePreset] || RIG_BLUEPRINTS.biped;
+  wrap.innerHTML = renderRigBlueprintSvg(basePreset);
+  const label = custom ? custom.name : basePreset.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+  titleEl.textContent = bp.bones > 0 ? `${label} • ${bp.bones}b` : `${label} • No Rig`;
+  hintEl.textContent = custom
+    ? `${bp.hint} (custom offsets)`
+    : bp.hint;
+  if (btn) {
+    const canPlace = !state.stageMode && basePreset !== 'prop' && !!(state.meshVerts?.length) && state.selectedModel?.mode !== 'stage';
+    btn.disabled = !canPlace;
+    btn.classList.toggle('active', canPlace && state.showRigGuide);
+    btn.textContent = !canPlace && basePreset !== 'prop'
+      ? 'Generate mesh to place'
+      : (state.showRigGuide ? 'Hide 3D Guide' : 'Place Joints in 3D');
+    btn.classList.toggle('hidden', basePreset === 'prop');
+  }
+}
+
+function autoPreviewRigPresetIn3D(basePreset) {
+  updateRigBlueprintCard();
+  if (state.stageMode || isPaint3DActive()) return;
+  if (basePreset === 'prop') {
+    if (state.showRigGuide) setRigGuideVisible(false);
+    return;
+  }
+  if (state.meshVerts?.length && state.selectedModel?.mode !== 'stage') {
+    setRigGuideVisible(true);
+    updateRigBlueprintCard();
+  }
+}
+
+$('btn-rbp-place3d')?.addEventListener('click', () => {
+  if (isPaint3DActive()) setPaint3DVisible(false);
+  if (!state.meshVerts?.length) {
+    toast('Generate or select a 3D model first to drag joints in 3D.', '');
+    return;
+  }
+  setRigGuideVisible(!state.showRigGuide);
+  updateRigBlueprintCard();
+});
+$('btn-rgh-done')?.addEventListener('click', () => {
+  setRigGuideVisible(false);
+  updateRigBlueprintCard();
+});
+
 $('rig-preset')?.addEventListener('change', () => {
   const { basePreset, custom } = resolveRigPreset($('rig-preset').value);
   if (custom) {
@@ -1546,7 +1647,7 @@ $('rig-preset')?.addEventListener('change', () => {
   state.jointOverrides = {};
   syncClipsForPreset(basePreset, true);
   updatePipelineCta();
-  if (state.showRigGuide && state.meshVerts?.length) updateRigGuide();
+  autoPreviewRigPresetIn3D(basePreset);
 });
 $('rig-mode')?.addEventListener('change', () => {
   updatePipelineCta();
@@ -1675,25 +1776,36 @@ $('anim-speed').addEventListener('change', (e) => {
   state.animSpeed = parseFloat(e.target.value) || 1.0;
 });
 
+function _setSelectedExtAnim(name, { dataUrl = null, libRel = null } = {}) {
+  state.extAnimDataUrl = dataUrl;
+  state.extAnimLibRel = libRel;
+  state.extAnimName = name || '';
+  if ($('ext-anim-name')) $('ext-anim-name').textContent = name || 'Optional CC0 clip';
+  if ($('clear-ext-anim')) $('clear-ext-anim').classList.toggle('hidden', !name);
+}
+
 $('btn-pick-ext-anim').addEventListener('click', () => $('file-ext-anim').click());
 $('file-ext-anim').addEventListener('change', (e) => {
   const f = e.target.files?.[0];
   if (!f) return;
   const reader = new FileReader();
-  reader.onload = () => {
-    state.extAnimDataUrl = reader.result;
-    state.extAnimName = f.name;
-    $('ext-anim-name').textContent = f.name;
-    $('clear-ext-anim').classList.remove('hidden');
-  };
+  reader.onload = () => _setSelectedExtAnim(f.name, { dataUrl: reader.result, libRel: null });
   reader.readAsDataURL(f);
   e.target.value = '';
 });
-$('clear-ext-anim').addEventListener('click', () => {
-  state.extAnimDataUrl = null;
-  state.extAnimName = '';
-  $('ext-anim-name').textContent = 'Optional CC0 clip';
-  $('clear-ext-anim').classList.add('hidden');
+$('clear-ext-anim').addEventListener('click', () => _setSelectedExtAnim(''));
+
+$('btn-clips-core')?.addEventListener('click', () => {
+  const preset = activeBaseRigPreset();
+  syncClipsForPreset(preset, true);
+  updatePipelineCta();
+});
+$('btn-clips-all')?.addEventListener('click', () => {
+  document.querySelectorAll('#anim-clips-grid label').forEach((lbl) => {
+    const inp = lbl.querySelector('input');
+    if (inp && !lbl.classList.contains('clip-unsupported')) inp.checked = true;
+  });
+  updatePipelineCta();
 });
 
 $('scale-mode')?.addEventListener('change', updateScaleModeUI);
@@ -1715,27 +1827,32 @@ $('btn-mirror')?.addEventListener('click', async () => {
   startPolling();
 });
 
-$('btn-export-pack')?.addEventListener('click', async () => {
+function closeExportModal() { $('export-modal')?.classList.add('hidden'); }
+$('btn-export-pack')?.addEventListener('click', () => {
   if (!state.selectedModel) return;
-  const btn = $('btn-export-pack');
-  btn.disabled = true;
+  $('export-modal')?.classList.remove('hidden');
+});
+$('btn-close-export')?.addEventListener('click', closeExportModal);
+$('btn-export-cancel')?.addEventListener('click', closeExportModal);
+$('export-modal')?.addEventListener('click', (e) => { if (e.target === $('export-modal')) closeExportModal(); });
+$('btn-export-confirm')?.addEventListener('click', async () => {
+  if (!state.selectedModel) return;
+  const engine = $('export-engine')?.value || 'godot4';
+  const btn = $('btn-export-confirm');
   const prev = btn.textContent;
+  btn.disabled = true;
   btn.textContent = 'Packing...';
   try {
-    const r = await fetch('/api/export-pack', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model_id: state.selectedModel.id }),
-    });
-    const d = await r.json().catch(() => ({}));
-    if (!r.ok || !d.download_url) {
-      toast(d.error || 'Export pack failed', 'err');
+    const res = await apiExportPack(state.selectedModel.id, engine);
+    if (!res.ok || !res.data?.download_url) {
+      toast(res.data?.error || 'Export pack failed', 'err');
       return;
     }
     const a = document.createElement('a');
-    a.href = d.download_url;
+    a.href = res.data.download_url;
     a.click();
-    toast(`Exported game pack (${fmtBytes(d.bytes)})`, 'ok');
+    closeExportModal();
+    toast(`Exported ${engine.toUpperCase()} pack (${fmtBytes(res.data.bytes)})`, 'ok');
   } finally {
     btn.disabled = false;
     btn.textContent = prev;
@@ -1761,10 +1878,12 @@ $('btn-batch-modal')?.addEventListener('click', () => $('batch-modal')?.classLis
 $('btn-close-batch')?.addEventListener('click', () => $('batch-modal')?.classList.add('hidden'));
 $('batch-modal')?.addEventListener('click', (e) => { if (e.target === $('batch-modal')) $('batch-modal').classList.add('hidden'); });
 $('drop-batch')?.addEventListener('click', () => $('file-batch')?.click());
-$('drop-batch')?.addEventListener('dragover', (e) => { e.preventDefault(); $('drop-batch').classList.add('dragover'); });
-$('drop-batch')?.addEventListener('dragleave', () => $('drop-batch').classList.remove('dragover'));
+$('drop-batch')?.addEventListener('dragenter', (e) => { e.preventDefault(); e.stopPropagation(); $('drop-batch').classList.add('dragover'); });
+$('drop-batch')?.addEventListener('dragover', (e) => { e.preventDefault(); e.stopPropagation(); $('drop-batch').classList.add('dragover'); });
+$('drop-batch')?.addEventListener('dragleave', (e) => { e.stopPropagation(); $('drop-batch').classList.remove('dragover'); });
 $('drop-batch')?.addEventListener('drop', (e) => {
   e.preventDefault();
+  e.stopPropagation();
   $('drop-batch').classList.remove('dragover');
   if (e.dataTransfer?.files?.length) addBatchFiles(e.dataTransfer.files);
 });
@@ -1976,9 +2095,10 @@ $('delete-modal')?.addEventListener('click', (e) => { if (e.target === $('delete
 // Global Drag-and-Drop: dropping an image anywhere starts a new model into FRONT slot
 let _gdoDepth = 0;
 const _isFileDrag = (e) => e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files');
+const _anyModalOpen = () => !!document.querySelector('.modal:not(.hidden)');
 window.addEventListener('dragenter', (e) => {
   if (!_isFileDrag(e)) return;
-  if (e.target.closest?.('.dropzone')) return;
+  if (_anyModalOpen() || e.target.closest?.('.dropzone')) return;
   _gdoDepth++;
   $('global-drop-overlay')?.classList.remove('hidden');
 });
@@ -1994,7 +2114,7 @@ window.addEventListener('dragleave', (e) => {
 window.addEventListener('drop', (e) => {
   _gdoDepth = 0;
   $('global-drop-overlay')?.classList.add('hidden');
-  if (e.target.closest?.('.dropzone') || !$('batch-modal')?.classList.contains('hidden')) return;
+  if (_anyModalOpen() || e.target.closest?.('.dropzone')) return;
   const f = e.dataTransfer?.files?.[0];
   if (!f || !f.type.startsWith('image/')) return;
   e.preventDefault();
@@ -2031,15 +2151,25 @@ $('btn-open-folder').addEventListener('click', async () => {
 function _renderAtlasModalTab(mapKey) {
   const m = state.selectedModel;
   if (!m) return;
-  const key = m.urls?.[mapKey] ? mapKey : 'atlas';
+  const isPaint = mapKey === 'paint';
+  const key = isPaint ? 'paint' : (m.urls?.[mapKey] ? mapKey : 'atlas');
   state.atlasModalMap = key;
   document.querySelectorAll('#atlas-map-tabs .seg-btn').forEach((b) => {
     const k = b.dataset.map;
-    b.disabled = !m.urls?.[k];
+    b.disabled = (k === 'paint') ? (!m.urls?.atlas || !!m.builtin) : !m.urls?.[k];
     b.classList.toggle('active', k === key);
   });
-  $('atlas-modal-img').src = m.urls[key];
-  $('atlas-download-link').href = `/api/files/${m.id}/${key}?download=1`;
+  $('atlas-modal-img')?.classList.toggle('hidden', isPaint);
+  $('atlas-paint-panel')?.classList.toggle('hidden', !isPaint);
+  if (isPaint) {
+    loadAtlasIntoPaintCanvas(`${m.urls.atlas}&_t=${Date.now()}`, m.id);
+    $('atlas-download-link').href = `/api/files/${m.id}/atlas?download=1`;
+  } else {
+    $('atlas-modal-img').src = m.urls[key];
+    $('atlas-download-link').href = `/api/files/${m.id}/${key}?download=1`;
+  }
+  const uvLink = $('atlas-uv-wire-link');
+  if (uvLink) uvLink.href = `/api/uv-template/${m.id}?atlas=1&download=1`;
 }
 
 $('btn-view-atlas').addEventListener('click', () => {
@@ -2164,7 +2294,7 @@ $('mm-erode-px')?.addEventListener('input', (e) => {
 
 window.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
-    for (const id of ['rename-modal', 'delete-modal', 'mask-modal', 'atlas-modal', 'batch-modal', 'mv-modal', 'storage-modal', 'rig-preset-modal', 'guide-modal']) {
+    for (const id of ['rename-modal', 'delete-modal', 'mask-modal', 'atlas-modal', 'batch-modal', 'mv-modal', 'refsheet-modal', 'storage-modal', 'rig-preset-modal', 'guide-modal', 'settings-modal', 'export-modal']) {
       const el = $(id);
       if (el && !el.classList.contains('hidden')) { el.classList.add('hidden'); return; }
     }
@@ -2175,6 +2305,7 @@ window.addEventListener('keydown', (e) => {
       return;
     }
     if (state.showRigGuide) { setRigGuideVisible(false); return; }
+    if (isPaint3DActive()) { setPaint3DVisible(false); return; }
   }
   const tag = (document.activeElement?.tagName || '').toLowerCase();
   if (tag === 'input' || tag === 'select' || tag === 'textarea') return;
@@ -2210,6 +2341,7 @@ initStageHooks({
   startPolling,
   onEnterStage: () => {
     if (state.showRigGuide) setRigGuideVisible(false);
+    if (isPaint3DActive()) setPaint3DVisible(false);
     clearWeightHeatmap();
     $('light-popover')?.classList.add('hidden');
     $('btn-light-panel')?.classList.remove('active');
@@ -2254,12 +2386,179 @@ $('btn-close-mv')?.addEventListener('click', closeMvModal);
 $('mv-modal')?.addEventListener('click', (e) => { if (e.target === $('mv-modal')) closeMvModal(); });
 $('btn-mv-views')?.addEventListener('click', openMvModal);
 
-async function startMvViewsJob({ overwrite = false, promptOverride = null, seedOverride = null, autoRebake = false }) {
+// 4-View Sheet (Pixel-locked Nano Banana / Photoshop Round-Trip)
+let _rsMode = 'textured';
+function closeRefSheetModal() {
+  $('refsheet-modal')?.classList.add('hidden');
+}
+function _updateRefSheetPreview() {
+  const m = state.selectedModel;
+  if (!m) return;
+  const img = $('rs-preview-img');
+  const dl = $('rs-download-link');
+  if (img) img.src = `/api/ref-sheet/${m.id}?mode=${_rsMode}&_t=${Date.now()}`;
+  if (dl) dl.href = `/api/ref-sheet/${m.id}?mode=${_rsMode}&download=1`;
+  document.querySelectorAll('#rs-mode-tabs .seg-btn').forEach((b) => {
+    b.classList.toggle('active', b.dataset.mode === _rsMode);
+  });
+}
+function openRefSheetModal() {
+  if (!state.selectedModel) {
+    toast('Select or generate a 3D model first to export its 4-View Sheet', 'warn');
+    return;
+  }
+  _updateRefSheetPreview();
+  $('refsheet-modal')?.classList.remove('hidden');
+}
+$('btn-ref-sheet')?.addEventListener('click', openRefSheetModal);
+$('btn-right-paint')?.addEventListener('click', () => {
+  if (!state.selectedModel?.urls?.atlas || state.selectedModel.builtin) {
+    toast('Select a generated model with an atlas first', 'warn');
+    return;
+  }
+  if (state.showRigGuide) setRigGuideVisible(false);
+  setPaint3DVisible(true);
+});
+$('btn-right-uv-wire')?.addEventListener('click', () => {
+  if (!state.selectedModel?.urls?.atlas) {
+    toast('Select a baked model with UVs first', 'warn');
+    return;
+  }
+  const a = document.createElement('a');
+  a.href = `/api/uv-template/${state.selectedModel.id}?atlas=1&download=1`;
+  a.download = `${state.selectedModel.id}_uv_wire.png`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+});
+const _importAtlasPngFile = (file) => {
+  const m = state.selectedModel;
+  if (!file || !m || m.builtin) return;
+  const reader = new FileReader();
+  reader.onload = async () => {
+    try {
+      const r = await fetch('/api/atlas-save', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model_id: m.id, atlas_data_url: reader.result }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok || !d.ok) {
+        toast(d.error || 'Atlas import failed', 'err');
+        return;
+      }
+      toast(`Replaced atlas & updated ${(d.updated_glbs || []).length} GLB(s)!`, 'ok');
+      await refreshModels(m.id);
+      selectModel(m.id);
+      _renderAtlasModalTab('atlas');
+    } catch (err) {
+      toast(`Atlas import failed: ${err.message || err}`, 'err');
+    }
+  };
+  reader.readAsDataURL(file);
+};
+$('btn-import-atlas')?.addEventListener('click', () => $('file-import-atlas')?.click());
+$('file-import-atlas')?.addEventListener('change', (e) => {
+  const file = e.target.files?.[0];
+  e.target.value = '';
+  if (file) _importAtlasPngFile(file);
+});
+$('atlas-modal')?.addEventListener('dragover', (e) => {
+  if (_isFileDrag(e)) e.preventDefault();
+});
+$('atlas-modal')?.addEventListener('drop', (e) => {
+  if (!_isFileDrag(e)) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const file = e.dataTransfer?.files?.[0];
+  if (file && file.type.startsWith('image/')) _importAtlasPngFile(file);
+});
+$('btn-close-refsheet')?.addEventListener('click', closeRefSheetModal);
+$('refsheet-modal')?.addEventListener('click', (e) => { if (e.target === $('refsheet-modal')) closeRefSheetModal(); });
+document.querySelectorAll('#rs-mode-tabs .seg-btn').forEach((b) => {
+  b.addEventListener('click', () => {
+    _rsMode = b.dataset.mode === 'clay' ? 'clay' : 'textured';
+    _updateRefSheetPreview();
+  });
+});
+$('btn-rs-copy-prompt')?.addEventListener('click', async () => {
+  const name = state.selectedModel?.name || 'the character';
+  const prompt = `Repaint this exact 2x2 orthographic turnaround sheet (FRONT, BACK, LEFT, RIGHT) of ${name} on a clean pure white background (#FFFFFF). Keep EVERY silhouette, pose, proportion, arm, tail, and quadrant divider strictly pixel-locked in place. Crisp seamless game-ready hand-painted textures, no extra shadows, no text.`;
+  try {
+    await navigator.clipboard.writeText(prompt);
+    toast('Copied Nano Banana prompt!', 'ok');
+  } catch {
+    toast('Could not copy to clipboard', 'warn');
+  }
+});
+async function _importRefSheetFile(file) {
+  const m = state.selectedModel;
+  if (!file || !m) return;
+  const reader = new FileReader();
+  reader.onload = async () => {
+    try {
+      const res = await fetch('/api/ref-sheet/import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model_id: m.id, image_data_url: reader.result }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok || !d.ok) {
+        toast(d.error || '4-View import failed', 'err');
+        return;
+      }
+      for (const slot of ['front', 'back', 'left', 'right']) {
+        if (d.views?.[slot]) {
+          state[`${slot}DataUrl`] = d.views[slot];
+          state[`${slot}Cleared`] = false;
+          setSlotPreview(slot, d.views[slot], '4-View');
+        }
+      }
+      closeRefSheetModal();
+      if ($('rs-auto-rebake')?.checked && m.has_raw) {
+        if ($('uv-mode')) $('uv-mode').value = 'blend';
+        toast('Imported 4 views — starting Seamless Blend Re-Bake...', 'ok');
+        await handleRebake();
+      } else {
+        toast('Imported FRONT / BACK / LEFT / RIGHT!', 'ok');
+      }
+    } catch (err) {
+      toast(`Import failed: ${err.message || err}`, 'err');
+    }
+  };
+  reader.readAsDataURL(file);
+}
+const _rsDrop = $('drop-refsheet');
+const _rsFile = $('file-refsheet');
+_rsDrop?.addEventListener('click', () => _rsFile?.click());
+_rsFile?.addEventListener('change', (e) => { if (e.target.files?.[0]) _importRefSheetFile(e.target.files[0]); e.target.value = ''; });
+_rsDrop?.addEventListener('dragenter', (e) => { e.preventDefault(); e.stopPropagation(); _rsDrop.classList.add('dragover'); });
+_rsDrop?.addEventListener('dragover', (e) => { e.preventDefault(); e.stopPropagation(); _rsDrop.classList.add('dragover'); });
+_rsDrop?.addEventListener('dragleave', (e) => { e.stopPropagation(); _rsDrop.classList.remove('dragover'); });
+_rsDrop?.addEventListener('drop', (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+  _rsDrop.classList.remove('dragover');
+  if (e.dataTransfer?.files?.[0]) _importRefSheetFile(e.dataTransfer.files[0]);
+});
+$('refsheet-modal')?.addEventListener('dragover', (e) => {
+  if (_isFileDrag(e)) e.preventDefault();
+});
+$('refsheet-modal')?.addEventListener('drop', (e) => {
+  if (!_isFileDrag(e)) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const f = e.dataTransfer?.files?.[0];
+  if (f && f.type.startsWith('image/')) _importRefSheetFile(f);
+});
+
+async function startMvViewsJob({ overwrite = false, promptOverride = null, seedOverride = null, qualityOverride = null, autoRebake = false }) {
   const payload = {
     image_data_url: state.frontDataUrl || undefined,
     model_id: state.selectedModel?.id || undefined,
-    prompt: promptOverride ?? ($('mv-prompt')?.value || $('model-name')?.value || ''),
+    prompt: promptOverride ?? ($('mv-prompt')?.value || $('ai-repair-prompt')?.value || ''),
     seed: seedOverride ?? (parseInt($('mv-seed')?.value || $('gen-seed')?.value || '42', 10) || 42),
+    quality: qualityOverride ?? ($('mv-quality')?.value || state.prefs?.mv_quality || 'balanced'),
     overwrite: !!overwrite,
     auto_rebake: !!autoRebake,
     rebake_params: autoRebake ? getFormParams() : undefined,
@@ -2326,8 +2625,9 @@ $('btn-ai-repair-seams')?.addEventListener('click', async () => {
     }
     await startMvViewsJob({
       overwrite: false,
-      promptOverride: $('model-name')?.value || '',
+      promptOverride: ($('ai-repair-prompt')?.value || $('mv-prompt')?.value || '').trim(),
       seedOverride: parseInt($('gen-seed')?.value || '42', 10) || 42,
+      qualityOverride: $('mv-quality')?.value || state.prefs?.mv_quality || 'balanced',
       autoRebake: willRebake,
     });
     toast(
@@ -2405,11 +2705,23 @@ $('storage-path-input')?.addEventListener('keydown', (e) => {
 });
 
 // ---------------- Saved Custom Bone Presets ----------------
-function renderCustomRigPresets(presets) {
+function renderCustomRigPresets(presets, builtinPresets = null) {
   const grp = $('custom-rig-presets-group');
+  const bgrp = $('builtin-rig-presets-group');
   const sel = $('rig-preset');
   if (!grp || !sel) return;
   const prevVal = sel.value;
+  if (Array.isArray(builtinPresets) && bgrp) {
+    state.builtinRigPresets = builtinPresets;
+    bgrp.innerHTML = '';
+    for (const bp of builtinPresets) {
+      const opt = document.createElement('option');
+      opt.value = bp.id;
+      opt.textContent = `${bp.name} (${bp.base_preset})`;
+      bgrp.appendChild(opt);
+    }
+    bgrp.classList.toggle('hidden', builtinPresets.length === 0);
+  }
   const list = Array.isArray(presets) ? presets : [];
   state.customRigPresets = list;
   grp.innerHTML = '';
@@ -2423,14 +2735,14 @@ function renderCustomRigPresets(presets) {
   if (prevVal && Array.from(sel.options).some((o) => o.value === prevVal)) {
     sel.value = prevVal;
   }
-  const { custom } = resolveRigPreset(sel.value);
-  $('btn-rig-preset-del')?.classList.toggle('hidden', !custom);
+  const { custom, isBuiltin } = resolveRigPreset(sel.value);
+  $('btn-rig-preset-del')?.classList.toggle('hidden', !custom || isBuiltin);
 }
 
 async function refreshRigPresets() {
   try {
     const d = await apiListRigPresets();
-    renderCustomRigPresets(d.presets || []);
+    renderCustomRigPresets(d.presets || [], d.builtin_presets || []);
   } catch (err) {
     console.warn('refreshRigPresets failed:', err);
   }
@@ -2457,10 +2769,10 @@ function applyCustomRigPreset(entry) {
   state.jointOverrides = (entry.joint_overrides && typeof entry.joint_overrides === 'object')
     ? JSON.parse(JSON.stringify(entry.joint_overrides))
     : {};
-  $('btn-rig-preset-del')?.classList.remove('hidden');
+  $('btn-rig-preset-del')?.classList.toggle('hidden', !!entry.builtin);
   syncClipsForPreset(entry.base_preset, false);
   updatePipelineCta();
-  if (state.showRigGuide && state.meshVerts?.length) updateRigGuide();
+  autoPreviewRigPresetIn3D(entry.base_preset);
   toast(`Applied bone preset "${entry.name}"`, 'ok');
 }
 
@@ -2521,10 +2833,237 @@ $('btn-rig-preset-del')?.addEventListener('click', async () => {
   toast(`Deleted bone preset "${custom.name}"`, 'ok');
 });
 
+// ---------------- Unified Settings & Cache Manager ----------------
+function _renderCacheRows(c) {
+  const host = $('cache-rows');
+  if (!host || !c) return;
+  const items = [
+    ['TripoSG Weights', c.weights_bytes || 0],
+    ['Saved Assets', c.output_bytes || 0],
+    ['HF Cache (total)', c.hf_cache_bytes || 0],
+    ['Redundant fp32 SDXL', c.sdxl_fp32_bytes || 0],
+    ['u2net / rembg Cache', c.u2net_cache_bytes || 0],
+    ['Unused bria-rmbg', c.bria_rmbg_bytes || 0],
+    ['MV-Adapter Repo', c.mv_adapter_bytes || 0],
+    ['Temp (.tmp)', c.tmp_bytes || 0],
+  ];
+  host.innerHTML = items.map(([k, b]) => `<div class="cache-row-item"><span>${k}</span><span>${fmtBytes(b)}</span></div>`).join('');
+  const total = (c.weights_bytes || 0) + (c.hf_cache_bytes || 0) + (c.u2net_cache_bytes || 0) + (c.tmp_bytes || 0);
+  if ($('cache-total-hint')) $('cache-total-hint').textContent = `Caches + weights: ${fmtBytes(total)}`;
+  if ($('btn-clean-fp32')) $('btn-clean-fp32').disabled = (c.sdxl_fp32_bytes || 0) === 0;
+  if ($('btn-clean-bria')) $('btn-clean-bria').disabled = (c.bria_rmbg_bytes || 0) === 0;
+  if ($('btn-clean-tmp')) $('btn-clean-tmp').disabled = (c.tmp_bytes || 0) === 0;
+}
+
+function closeSettingsModal() { $('settings-modal')?.classList.add('hidden'); }
+async function openSettingsModal() {
+  $('settings-modal')?.classList.remove('hidden');
+  try {
+    const d = await apiGetSettings();
+    if ($('set-weights-dir')) $('set-weights-dir').value = d.weights_dir || '';
+    if ($('set-output-dir')) $('set-output-dir').value = d.output_dir || '';
+    if ($('set-device')) $('set-device').value = d.device || 'auto';
+    if ($('set-blender-bin')) $('set-blender-bin').value = d.blender_bin || '';
+    if (d.prefs) {
+      state.prefs = { ...state.prefs, ...d.prefs };
+      if ($('set-pref-style')) $('set-pref-style').value = state.prefs.visual_style || 'pbr_clean';
+      if ($('set-pref-faces')) $('set-pref-faces').value = String(state.prefs.target_faces || 8000);
+      if ($('set-pref-mvq')) $('set-pref-mvq').value = state.prefs.mv_quality || 'balanced';
+      if ($('set-pref-mirror-side')) $('set-pref-mirror-side').checked = state.prefs.mirror_side !== false;
+    }
+    _renderCacheRows(d.caches);
+  } catch (err) {
+    toast(`Could not load settings: ${err.message || err}`, 'err');
+  }
+}
+$('btn-settings')?.addEventListener('click', openSettingsModal);
+$('btn-close-settings')?.addEventListener('click', closeSettingsModal);
+$('btn-settings-cancel')?.addEventListener('click', closeSettingsModal);
+$('settings-modal')?.addEventListener('click', (e) => { if (e.target === $('settings-modal')) closeSettingsModal(); });
+$('btn-settings-save')?.addEventListener('click', async () => {
+  const payload = {
+    weights_dir: ($('set-weights-dir')?.value || '').trim(),
+    output_dir: ($('set-output-dir')?.value || '').trim(),
+    device: $('set-device')?.value || 'auto',
+    blender_bin: ($('set-blender-bin')?.value || '').trim(),
+    prefs: {
+      visual_style: $('set-pref-style')?.value || 'pbr_clean',
+      target_faces: parseInt($('set-pref-faces')?.value || '8000', 10) || 8000,
+      mv_quality: $('set-pref-mvq')?.value || 'balanced',
+      mirror_side: !!$('set-pref-mirror-side')?.checked,
+    },
+  };
+  const res = await apiSaveSettings(payload);
+  if (!res.ok) { toast(res.data?.error || 'Could not save settings', 'err'); return; }
+  state.prefs = { ...state.prefs, ...(res.data?.prefs || {}) };
+  if ($('mv-quality')) $('mv-quality').value = state.prefs.mv_quality || 'balanced';
+  state.models = res.data?.models || [];
+  renderCustomRigPresets(res.data?.rig_presets || []);
+  _renderCacheRows(res.data?.caches);
+  await refreshModels();
+  closeSettingsModal();
+  toast('Settings saved!', 'ok');
+});
+for (const [btnId, target] of [['btn-clean-fp32', 'sdxl_fp32'], ['btn-clean-bria', 'bria_rmbg'], ['btn-clean-tmp', 'tmp']]) {
+  $(btnId)?.addEventListener('click', async () => {
+    const res = await apiCleanCache(target);
+    if (!res.ok) { toast(res.data?.error || 'Cleanup failed', 'err'); return; }
+    _renderCacheRows(res.data?.caches);
+    toast(`Freed ${fmtBytes(res.data?.freed_bytes || 0)}`, 'ok');
+  });
+}
+
+// ---------------- CC0 Animation Library Modal (1-Click Drop) ----------------
+let _animLibClips = [];
+
+function _renderAnimLibClips() {
+  const host = $('anim-lib-clips');
+  const cnt = $('anim-lib-count');
+  if (!host) return;
+  const q = ($('anim-lib-filter')?.value || '').trim().toLowerCase();
+  const list = q
+    ? _animLibClips.filter((c) => `${c.name} ${c.pack} ${c.filename}`.toLowerCase().includes(q))
+    : _animLibClips;
+  if (cnt) cnt.textContent = `${list.length} clip${list.length === 1 ? '' : 's'}`;
+  if (!list.length) {
+    host.innerHTML = `<div class="hint" style="text-align:center;padding:18px 8px;">${
+      _animLibClips.length ? 'No clips match your filter.' : 'No external CC0 packs dropped yet. Download a pack below and drop its <code>.zip</code> (or any <code>.glb / .fbx</code>) right onto this window!'
+    }</div>`;
+    return;
+  }
+  host.innerHTML = list.map((c) => `
+    <button type="button" class="anim-lib-clip-item" data-rel="${escapeHtml(c.rel)}" data-name="${escapeHtml(c.name)}">
+      <span>${escapeHtml(c.name)}</span>
+      <span class="anim-lib-clip-meta">${escapeHtml(c.pack)} • .${escapeHtml(c.ext)} • ${fmtBytes(c.bytes)}</span>
+    </button>
+  `).join('');
+  host.querySelectorAll('.anim-lib-clip-item').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      _setSelectedExtAnim(btn.dataset.name || btn.dataset.rel, { dataUrl: null, libRel: btn.dataset.rel });
+      $('anim-lib-modal')?.classList.add('hidden');
+      toast(`Attached "${btn.dataset.name}" — click Bake Animations!`, 'ok');
+    });
+  });
+}
+
+function _renderAnimLibPacks(packs = []) {
+  const host = $('anim-lib-packs');
+  if (!host) return;
+  host.innerHTML = packs.map((p) => `
+    <a class="anim-pack-card" href="${escapeHtml(p.url)}" target="_blank" rel="noopener noreferrer">
+      <div class="anim-pack-head">
+        <span>${escapeHtml(p.name)}</span>
+        <span class="anim-pack-badge">${escapeHtml(p.license)} • ${escapeHtml(p.size)}</span>
+      </div>
+      <div class="anim-pack-desc">${escapeHtml(p.clips)} — ${escapeHtml(p.desc)}</div>
+    </a>
+  `).join('');
+}
+
+async function openAnimLibModal() {
+  const modal = $('anim-lib-modal');
+  if (!modal) return;
+  modal.classList.remove('hidden');
+  try {
+    const data = await apiListAnimLibrary();
+    _animLibClips = Array.isArray(data?.clips) ? data.clips : [];
+    _renderAnimLibClips();
+    _renderAnimLibPacks(data?.packs || []);
+  } catch (err) {
+    toast(`Could not load CC0 library: ${err.message || err}`, 'err');
+  }
+}
+
+async function _importAnimLibFile(file) {
+  if (!file) return;
+  const low = file.name.toLowerCase();
+  if (!/\.(zip|glb|gltf|fbx)$/.test(low)) {
+    toast('Drop a .zip pack or a .glb / .gltf / .fbx animation file.', 'err');
+    return;
+  }
+  toast(`Importing ${file.name}...`, '');
+  const reader = new FileReader();
+  reader.onload = async () => {
+    try {
+      const res = await apiImportAnimLibrary(file.name, reader.result);
+      if (!res.ok || !res.data?.ok) {
+        toast(res.data?.error || 'Import failed', 'err');
+        return;
+      }
+      _animLibClips = Array.isArray(res.data.clips) ? res.data.clips : [];
+      _renderAnimLibClips();
+      const added = res.data.added || [];
+      if (!low.endsWith('.zip') && added.length === 1) {
+        const rel = added[0];
+        const hit = _animLibClips.find((c) => c.rel === rel);
+        _setSelectedExtAnim(hit?.name || file.name, { dataUrl: null, libRel: rel });
+        $('anim-lib-modal')?.classList.add('hidden');
+        toast(`Imported & selected "${hit?.name || file.name}"!`, 'ok');
+      } else {
+        toast(`Imported ${added.length} animation file${added.length === 1 ? '' : 's'} into CC0 Library!`, 'ok');
+      }
+    } catch (err) {
+      toast(`Import failed: ${err.message || err}`, 'err');
+    }
+  };
+  reader.readAsDataURL(file);
+}
+
+$('btn-open-anim-lib')?.addEventListener('click', openAnimLibModal);
+$('btn-close-anim-lib')?.addEventListener('click', () => $('anim-lib-modal')?.classList.add('hidden'));
+$('anim-lib-modal')?.addEventListener('click', (e) => {
+  if (e.target === $('anim-lib-modal')) $('anim-lib-modal').classList.add('hidden');
+});
+$('anim-lib-filter')?.addEventListener('input', _renderAnimLibClips);
+const _dzAnim = $('drop-anim-lib');
+_dzAnim?.addEventListener('click', () => $('file-anim-lib')?.click());
+$('file-anim-lib')?.addEventListener('change', (e) => {
+  const f = e.target.files?.[0];
+  e.target.value = '';
+  if (f) _importAnimLibFile(f);
+});
+for (const el of [_dzAnim, $('anim-lib-modal')]) {
+  el?.addEventListener('dragover', (e) => {
+    if (_isFileDrag(e)) {
+      e.preventDefault();
+      e.stopPropagation();
+      _dzAnim?.classList.add('dragover');
+    }
+  });
+  el?.addEventListener('dragleave', (e) => {
+    if (el === _dzAnim) _dzAnim.classList.remove('dragover');
+  });
+  el?.addEventListener('drop', (e) => {
+    if (!_isFileDrag(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    _dzAnim?.classList.remove('dragover');
+    const f = e.dataTransfer?.files?.[0];
+    if (f) _importAnimLibFile(f);
+  });
+}
+
 // ---------------- Boot ----------------
 attachHelpBadges();
 initGuideModal();
+initPaint3D(async (modelId) => {
+  await refreshModels(modelId);
+});
+
+initTexPaint(async (modelId) => {
+  await refreshModels(modelId);
+  if (state.selectedModel?.urls?.atlas) {
+    loadAtlasIntoPaintCanvas(`${state.selectedModel.urls.atlas}&_t=${Date.now()}`, modelId);
+  }
+});
+apiGetSettings().then((d) => {
+  if (d?.prefs) {
+    state.prefs = { ...state.prefs, ...d.prefs };
+    if ($('mv-quality')) $('mv-quality').value = state.prefs.mv_quality || 'balanced';
+  }
+}).catch(() => {});
 syncClipsForPreset(activeBaseRigPreset(), false);
+updateRigBlueprintCard();
 updatePipelineCta();
 updateBlendViewsWarn();
 updateUnirigWarn();

@@ -59,12 +59,12 @@ class TestMvViews(unittest.TestCase):
 
         saved = mv_views.slice_mvadapter_grid(grid_p, self.td / "out", num_views=6)
         self.assertEqual(set(saved.keys()), {"right", "back", "left"})
-        r_px = np.asarray(Image.open(saved["right"]))[32, 32]
-        b_px = np.asarray(Image.open(saved["back"]))[32, 32]
         l_px = np.asarray(Image.open(saved["left"]))[32, 32]
-        self.assertEqual(tuple(int(c) for c in r_px), (0, 255, 0))
+        b_px = np.asarray(Image.open(saved["back"]))[32, 32]
+        r_px = np.asarray(Image.open(saved["right"]))[32, 32]
+        self.assertEqual(tuple(int(c) for c in l_px), (0, 255, 0))
         self.assertEqual(tuple(int(c) for c in b_px), (0, 0, 255))
-        self.assertEqual(tuple(int(c) for c in l_px), (255, 0, 255))
+        self.assertEqual(tuple(int(c) for c in r_px), (255, 0, 255))
 
     def test_slice_4_view_strip(self) -> None:
         colors = [(200, 10, 10), (10, 200, 10), (10, 10, 200), (200, 200, 10)]
@@ -75,9 +75,9 @@ class TestMvViews(unittest.TestCase):
         Image.fromarray(strip, mode="RGB").save(grid_p)
 
         saved = mv_views.slice_mvadapter_grid(grid_p, self.td / "out4", num_views=4)
-        self.assertEqual(tuple(int(c) for c in np.asarray(Image.open(saved["right"]))[24, 24]), (10, 200, 10))
+        self.assertEqual(tuple(int(c) for c in np.asarray(Image.open(saved["left"]))[24, 24]), (10, 200, 10))
         self.assertEqual(tuple(int(c) for c in np.asarray(Image.open(saved["back"]))[24, 24]), (10, 10, 200))
-        self.assertEqual(tuple(int(c) for c in np.asarray(Image.open(saved["left"]))[24, 24]), (200, 200, 10))
+        self.assertEqual(tuple(int(c) for c in np.asarray(Image.open(saved["right"]))[24, 24]), (200, 200, 10))
 
     def test_prepare_reference_image_gray_canvas(self) -> None:
         arr = np.full((120, 120, 3), 255, dtype=np.uint8)
@@ -113,6 +113,53 @@ class TestMvViews(unittest.TestCase):
         self.assertNotIn("pipe.enable_attention_slicing(", code_only)
         self.assertNotIn("pipe.enable_sequential_cpu_offload(", code_only)
         self.assertIn('"cross_attention_kwargs": {"scale": 1.0}', code_only)
+        # Streaming non-mmap adapter loader prevents Windows os error 1455
+        self.assertIn("_load_custom_adapter_low_mem", code_only)
+
+    def test_streaming_non_mmap_adapter_loader(self) -> None:
+        import importlib.util
+        import json
+        import struct
+
+        if importlib.util.find_spec("torch") is None:
+            self.skipTest("torch not installed in system python")
+        import torch
+
+        t_unet = np.linspace(-1.0, 1.0, 12, dtype=np.float32).reshape(3, 4)
+        t_cond = np.full((2, 2), 0.5, dtype=np.float32)
+        blob = t_unet.tobytes() + t_cond.tobytes()
+        header = {
+            "layer.weight": {"dtype": "F32", "shape": [3, 4], "data_offsets": [0, t_unet.nbytes]},
+            "adapter.bias": {"dtype": "F32", "shape": [2, 2], "data_offsets": [t_unet.nbytes, len(blob)]},
+            "unused.extra": {"dtype": "F32", "shape": [2, 2], "data_offsets": [t_unet.nbytes, len(blob)]},
+        }
+        hdr_b = json.dumps(header).encode("utf-8")
+        st_path = self.td / "tiny.safetensors"
+        st_path.write_bytes(struct.pack("<Q", len(hdr_b)) + hdr_b + blob)
+
+        class _FakeMod(torch.nn.Module):
+            def __init__(self, key: str, shape: tuple[int, ...]) -> None:
+                super().__init__()
+                self.register_parameter(key, torch.nn.Parameter(torch.zeros(shape, dtype=torch.float32)))
+
+        class _FakePipe:
+            def __init__(self) -> None:
+                self.unet = torch.nn.Module()
+                self.unet.layer = torch.nn.Module()
+                self.unet.layer.register_parameter("weight", torch.nn.Parameter(torch.zeros((3, 4), dtype=torch.float32)))
+                self.cond_encoder = torch.nn.Module()
+                self.cond_encoder.adapter = torch.nn.Module()
+                self.cond_encoder.adapter.register_parameter("bias", torch.nn.Parameter(torch.zeros((2, 2), dtype=torch.float32)))
+
+        pipe = _FakePipe()
+        n = mv_views._load_custom_adapter_low_mem(
+            pipe, "unused/repo", "tiny.safetensors", dtype=torch.float16, model_file_override=st_path
+        )
+        self.assertEqual(n, 2)
+        self.assertEqual(pipe.unet.layer.weight.dtype, torch.float16)
+        self.assertEqual(pipe.cond_encoder.adapter.bias.dtype, torch.float16)
+        self.assertTrue(np.allclose(pipe.unet.layer.weight.detach().float().numpy(), t_unet, atol=1e-3))
+        self.assertTrue(np.allclose(pipe.cond_encoder.adapter.bias.detach().float().numpy(), t_cond, atol=1e-3))
 
 
 if __name__ == "__main__":

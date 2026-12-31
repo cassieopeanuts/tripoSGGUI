@@ -10,8 +10,10 @@ __pycache__/
 # Model weights & generated user assets
 weights/
 output/
+anim_library/
 mv_adapter/
 .triposg_studio_config.json
+.triposg_doctor_cache.json
 .triposg_studio.log
 *.safetensors
 *.ckpt

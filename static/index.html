@@ -27,6 +27,7 @@
       <span id="gpu-pill" class="pill pill-muted">Checking GPU...</span>
       <button id="btn-unload-gpu" class="btn btn-gpu btn-sm" disabled title="GPU VRAM is already free (worker cold)" data-help-tip="btn-unload-gpu">VRAM Free</button>
       <span id="model-stats-pill" class="pill pill-stats">No model loaded</span>
+      <span id="poly-budget-pill" class="pill pill-budget hidden" title="Triangle budget tier"></span>
     </div>
 
     <div class="topbar-actions">
@@ -39,6 +40,7 @@
       <button id="btn-export-pack" class="btn btn-ghost" disabled data-help-tip="btn-export-pack">Export Pack</button>
       <button id="btn-download-glb" class="btn btn-ghost" disabled>Download GLB</button>
       <button id="btn-open-folder" class="btn btn-ghost" disabled>Open Folder</button>
+      <button id="btn-settings" class="btn btn-ghost btn-icon-top" title="Settings, Paths &amp; Cache Cleanup" data-help-tip="btn-settings">⚙</button>
       <button id="btn-guide" class="btn btn-ghost btn-guide-top" title="Open TripoSG Studio Beginner's Guide">? Guide</button>
     </div>
   </header>
@@ -69,10 +71,7 @@
       <section class="panel" id="concept-views-panel">
         <div class="panel-head">
           <span>Concept Views</span>
-          <div style="display:flex;gap:4px;">
-            <button type="button" id="btn-mv-views" class="mini-btn" data-help-tip="btn-mv-views">AI Views</button>
-            <button type="button" id="btn-mask-preview" class="mini-btn" data-help-tip="btn-mask-preview">Mask Preview</button>
-          </div>
+          <button type="button" id="btn-mask-preview" class="mini-btn" data-help-tip="btn-mask-preview">Mask Preview</button>
         </div>
         <div class="drop-grid">
           <div class="dropzone" id="drop-front" data-slot="front" tabindex="0">
@@ -354,148 +353,8 @@
         </div>
       </details>
 
-      <details class="panel collapsible" open>
-        <summary><span>Auto-Rig (Blender 5.2)</span><span id="rig-status-badge" class="sum-badge">OFF</span></summary>
-        <div class="collapsible-body">
-          <label class="check-row chain-toggle">
-            <input id="opt-chain-rig" type="checkbox" checked />
-            <span>Run automatically after Generate</span>
-          </label>
-          <div class="two-col">
-            <div>
-              <label class="field-label" for="rig-preset">Skeleton Preset <span class="help-q" tabindex="0" data-help-tip="rig-preset">?</span></label>
-              <select id="rig-preset" class="select-input">
-                <option value="biped" selected>Biped / Humanoid (21b)</option>
-                <option value="creature_tail">Humanoid + Tail (25b)</option>
-                <option value="humanoid_wings">Humanoid + Wings (27b)</option>
-                <option value="quadruped">Quadruped 4-Leg (21b)</option>
-                <option value="avian">Bird / Wyvern (19b)</option>
-                <option value="arachnid">Arachnid 8-Leg (29b)</option>
-                <option value="serpent">Serpent / Tentacle (10b)</option>
-                <option value="hand_right">Hand: Right (19b)</option>
-                <option value="hand_left">Hand: Left (19b)</option>
-                <option value="head_bust">Head / Bust (5b)</option>
-                <option value="prop_sockets">Prop: Grip &amp; Tip Sockets (3b)</option>
-                <option value="prop_hinge">Prop: Hinge / Lid (2b)</option>
-                <option value="prop_root">Prop: Single Root (1b)</option>
-                <option value="prop">Static / None</option>
-                <optgroup id="custom-rig-presets-group" label="Saved Custom Presets" class="hidden"></optgroup>
-              </select>
-              <div class="rig-preset-actions">
-                <button type="button" id="btn-rig-preset-save" class="mini-btn" style="flex:1;" data-help-tip="btn-rig-preset-save">Save Preset</button>
-                <button type="button" id="btn-rig-preset-del" class="mini-btn hidden" title="Delete selected custom bone preset">×</button>
-              </div>
-            </div>
-            <div>
-              <label class="field-label" for="rig-mode">Rig Engine <span class="help-q" tabindex="0" data-help-tip="rig-mode">?</span></label>
-              <select id="rig-mode" class="select-input">
-                <option value="blender_auto" selected>Blender Auto (CPU)</option>
-                <option value="unirig_worker">UniRig Worker (CUDA)</option>
-                <option value="none">None</option>
-              </select>
-            </div>
-          </div>
-          <div id="unirig-warn" class="inline-warn hidden"><strong>UniRig not configured</strong> (<code>TRIPOSG_UNIRIG_CMD</code> unset). Switch to <strong>Blender Auto (CPU)</strong> on Intel Arc / macOS / CPU.</div>
-          <label class="check-row">
-            <input id="opt-rig-normalize" type="checkbox" checked />
-            <span>Normalize before rigging <em>(ground Y=0 &amp; weld)</em></span>
-          </label>
-          <details class="sub-collapsible" id="rig-offsets-details">
-            <summary>
-              <span>Joint Offsets</span>
-              <span class="live-badge">Live 3D Guide</span>
-            </summary>
-            <div class="sub-collapsible-body">
-              <div class="lp-row">
-                <label for="rig-hip-offset"><span id="lbl-rig-hip">Hip / Pelvis Height</span> <span id="rig-hip-val">0.00</span></label>
-                <input id="rig-hip-offset" type="range" min="-0.15" max="0.15" step="0.01" value="0" />
-              </div>
-              <div class="lp-row">
-                <label for="rig-shoulder-offset">Shoulder / Neck Height <span id="rig-shoulder-off-val">0.00</span></label>
-                <input id="rig-shoulder-offset" type="range" min="-0.15" max="0.15" step="0.01" value="0" />
-              </div>
-              <div class="lp-row">
-                <label for="rig-shoulder-scale"><span id="lbl-rig-shoulder">Shoulder / Arm Width</span> <span id="rig-shoulder-val">1.00×</span></label>
-                <input id="rig-shoulder-scale" type="range" min="0.65" max="1.40" step="0.05" value="1" />
-              </div>
-              <div class="lp-row">
-                <label for="rig-leg-scale">Leg / Hip Span <span id="rig-leg-val">1.00×</span></label>
-                <input id="rig-leg-scale" type="range" min="0.65" max="1.50" step="0.05" value="1" />
-              </div>
-              <div class="lp-row">
-                <label for="rig-tail-pitch"><span id="lbl-rig-tail">Tail / Abdomen Pitch</span> <span id="rig-tail-val">0.00</span></label>
-                <input id="rig-tail-pitch" type="range" min="-0.45" max="0.45" step="0.05" value="0" />
-              </div>
-              <div class="offsets-foot">
-                <span class="hint">Preview updates live in 3D</span>
-                <button type="button" id="btn-reset-rig-offsets" class="mini-btn">Reset</button>
-              </div>
-            </div>
-          </details>
-        </div>
-      </details>
-
-      <details class="panel collapsible">
-        <summary><span>Auto-Animate (glTF Clips)</span><span id="anim-status-badge" class="sum-badge">OFF</span></summary>
-        <div class="collapsible-body">
-          <label class="check-row chain-toggle">
-            <input id="opt-chain-anim" type="checkbox" checked />
-            <span>Run automatically after Rig</span>
-          </label>
-          <div class="anim-clip-grid" id="anim-clips-grid">
-            <label><input type="checkbox" value="Idle" checked /> Idle</label>
-            <label><input type="checkbox" value="Walk" checked /> Walk</label>
-            <label><input type="checkbox" value="Run" checked /> Run</label>
-            <label><input type="checkbox" value="Attack" checked /> Attack</label>
-            <label><input type="checkbox" value="Jump" /> Jump</label>
-            <label><input type="checkbox" value="Hit" checked /> Hit</label>
-            <label><input type="checkbox" value="Death" checked /> Death</label>
-            <label><input type="checkbox" value="Fly" /> Fly</label>
-            <label><input type="checkbox" value="Tail_Wag" /> Tail Wag</label>
-            <label><input type="checkbox" value="Slither" /> Slither</label>
-            <label><input type="checkbox" value="Open" /> Open</label>
-            <label><input type="checkbox" value="Float_Spin" /> Float Spin</label>
-            <label><input type="checkbox" value="Hand_Idle" /> Hand Idle</label>
-            <label><input type="checkbox" value="Grip_Handle" /> Grip Handle</label>
-            <label><input type="checkbox" value="Grip_Trigger" /> Grip Trigger</label>
-            <label><input type="checkbox" value="Grip_Pistol" /> Grip Pistol</label>
-            <label><input type="checkbox" value="Grip_Sword" /> Grip Sword</label>
-            <label><input type="checkbox" value="Grip_Torch" /> Grip Torch</label>
-            <label><input type="checkbox" value="Grip_TwoHanded" /> Grip 2H</label>
-            <label><input type="checkbox" value="Fist" /> Fist</label>
-            <label><input type="checkbox" value="Open_Spread" /> Open Spread</label>
-            <label><input type="checkbox" value="Point" /> Point</label>
-            <label><input type="checkbox" value="Pinch" /> Pinch</label>
-            <label><input type="checkbox" value="Talk" /> Talk</label>
-            <label><input type="checkbox" value="Nod" /> Nod</label>
-            <label><input type="checkbox" value="Look_Around" /> Look Around</label>
-            <label><input type="checkbox" value="Open_Wide" /> Open Wide</label>
-          </div>
-          <div class="ext-anim-row">
-            <input type="file" id="file-ext-anim" accept=".glb,.gltf,.fbx" hidden />
-            <button type="button" id="btn-pick-ext-anim" class="mini-btn">+ Retarget .glb/.fbx</button>
-            <span id="ext-anim-name" class="ext-anim-name">Optional CC0 clip</span>
-            <button type="button" id="clear-ext-anim" class="mini-btn hidden" title="Clear clip">×</button>
-          </div>
-          <label class="check-row">
-            <input id="opt-anim-inplace" type="checkbox" checked />
-            <span>In-place root lock</span>
-          </label>
-        </div>
-      </details>
-
       <div class="cta-stack">
         <button id="btn-generate" class="btn btn-primary">Generate → Rig → Animate</button>
-        <div class="cta-section-label">Iterate Selected Model (~4s)</div>
-        <div class="two-col">
-          <button id="btn-rebake" class="btn btn-secondary" disabled data-help-tip="btn-rebake">Re-Bake</button>
-          <button id="btn-ai-repair-seams" class="btn btn-secondary btn-ai-seams" disabled data-help-tip="btn-ai-repair-seams">AI Repair Seams</button>
-        </div>
-        <div class="two-col">
-          <button id="btn-mirror" class="btn btn-secondary" disabled data-help-tip="btn-mirror">Mirror L↔R</button>
-          <button id="btn-rig" class="btn btn-secondary" disabled data-help-tip="btn-rig">Apply Auto-Rig</button>
-        </div>
-        <button id="btn-animate" class="btn btn-secondary" disabled data-help-tip="btn-animate">Bake Animations</button>
       </div>
       </div>
       </div>
@@ -649,7 +508,8 @@
             </div>
             <button type="button" id="btn-skeleton" class="tb-btn">Bones</button>
           </div>
-          <button type="button" id="btn-rig-guide" class="tb-btn" title="Preview & adjust skeleton landmarks live in 3D">Rig Guide</button>
+          <button type="button" id="btn-rig-guide" class="tb-btn" title="Preview &amp; adjust skeleton landmarks live in 3D">Rig Guide</button>
+          <button type="button" id="btn-paint3d" class="tb-btn" data-help-tip="btn-paint3d">Paint 3D</button>
           <div class="stage-toolbar hidden" id="stage-toolbar">
             <div class="seg-group" id="stage-tb-gizmo">
               <button type="button" class="seg-btn active" data-gizmo="translate">Move (G)</button>
@@ -726,6 +586,21 @@
           <div class="vp-empty-sub">Left-drag to orbit • Scroll to zoom • Right-drag to pan</div>
         </div>
 
+        <div class="rig-guide-hud hidden" id="paint3d-hud" style="gap:6px;">
+          <div class="seg-group" id="p3d-tools">
+            <button type="button" class="seg-btn active" data-tool="brush">Brush</button>
+            <button type="button" class="seg-btn" data-tool="soften">Soften</button>
+            <button type="button" class="seg-btn" data-tool="pick">Pick (Alt)</button>
+          </div>
+          <input type="color" id="p3d-color" value="#c7bab0" class="tp-color" title="Brush color" />
+          <label class="tp-slider" style="color:var(--text);">Size <span id="p3d-size-val">18px</span><input type="range" id="p3d-size" min="4" max="64" value="18" style="width:68px;" /></label>
+          <label class="tp-slider" style="color:var(--text);">Alpha <span id="p3d-alpha-val">78%</span><input type="range" id="p3d-alpha" min="10" max="100" value="78" style="width:62px;" /></label>
+          <button type="button" class="tb-btn" id="btn-p3d-undo" title="Undo" disabled>↩</button>
+          <button type="button" class="tb-btn" id="btn-p3d-redo" title="Redo" disabled>↪</button>
+          <button type="button" class="tb-btn btn-rgh-apply" id="btn-p3d-save" title="Save directly to atlas.png &amp; GLBs (~0.05s)">Save 3D</button>
+          <button type="button" class="tb-btn" id="btn-p3d-exit">Done</button>
+        </div>
+
         <div class="rig-guide-hud hidden" id="rig-guide-hud">
           <span class="rgh-label" id="rgh-label">Drag any joint dot to move • Right-click dot to reset</span>
           <span class="rgh-badge hidden" id="rgh-count">0 edited</span>
@@ -734,8 +609,9 @@
           <button type="button" class="tb-btn" id="btn-rgh-redo" title="Redo joint edit (Ctrl+Y)" disabled>↪</button>
           <button type="button" class="tb-btn" id="btn-rgh-save-preset" data-help-tip="btn-rig-preset-save">Save Preset</button>
           <button type="button" class="tb-btn" id="btn-rgh-reset" title="Reset all manually dragged joint points">Reset Points</button>
-          <button type="button" class="tb-btn btn-rgh-apply" id="btn-rgh-apply" title="Re-rig mesh using your current joint positions">Apply &amp; Re-Rig</button>
-          <button type="button" class="tb-btn btn-rgh-apply-anim" id="btn-rgh-apply-anim" title="Re-rig and re-bake animations with your current joint positions">Rig &amp; Re-Animate</button>
+          <button type="button" class="tb-btn btn-rgh-apply" id="btn-rgh-apply" title="Rig mesh using your current joint positions">Apply Auto-Rig</button>
+          <button type="button" class="tb-btn btn-rgh-apply-anim" id="btn-rgh-apply-anim" title="Rig and bake animations with your current joint positions">Rig &amp; Animate</button>
+          <button type="button" class="tb-btn" id="btn-rgh-done" title="Hide Rig Guide overlay">Done</button>
         </div>
 
         <div class="vp-hint">Orbit: Left-drag • Zoom: Wheel • Pan: Right-drag</div>
@@ -770,13 +646,206 @@
         <div class="library-cards" id="library-cards"></div>
       </section>
     </main>
+
+    <aside class="sidebar sidebar-right" id="inspector-right">
+      <section class="panel">
+        <div class="panel-head">
+          <span>Repair &amp; Textures</span>
+          <span class="hint">Selected Model</span>
+        </div>
+        <button type="button" id="btn-ref-sheet" class="btn btn-ref-hero" data-help-tip="btn-ref-sheet">4-View Sheet (Nano Banana)</button>
+        <div class="two-col">
+          <button type="button" id="btn-right-paint" class="btn btn-secondary btn-sm" title="Open 2D seam paint editor">Paint Seams</button>
+          <button type="button" id="btn-right-uv-wire" class="btn btn-secondary btn-sm" data-help-tip="atlas-uv-wire-link">UV Wireframe</button>
+        </div>
+        <div class="inspector-sublabel">Re-Bake &amp; Mesh</div>
+        <div class="two-col">
+          <button id="btn-rebake" class="btn btn-secondary" disabled data-help-tip="btn-rebake">Re-Bake</button>
+          <button id="btn-mirror" class="btn btn-secondary" disabled data-help-tip="btn-mirror">Mirror L↔R</button>
+        </div>
+        <div class="inspector-sublabel">Local AI Views (Optional)</div>
+        <input id="ai-repair-prompt" class="text-input ai-repair-prompt" type="text" placeholder="Optional prompt (e.g. tabby cat, red bandana)" />
+        <div class="two-col">
+          <button id="btn-ai-repair-seams" class="btn btn-secondary btn-ai-seams" disabled data-help-tip="btn-ai-repair-seams">AI Repair Seams</button>
+          <button type="button" id="btn-mv-views" class="btn btn-secondary btn-sm" data-help-tip="btn-mv-views">AI Views Setup</button>
+        </div>
+      </section>
+
+      <details class="panel collapsible" open>
+        <summary><span>Auto-Rig (Blender 5.2)</span><span id="rig-status-badge" class="sum-badge">OFF</span></summary>
+        <div class="collapsible-body">
+          <label class="check-row chain-toggle">
+            <input id="opt-chain-rig" type="checkbox" checked />
+            <span>Run automatically after Generate <em>(uncheck to place joints first)</em></span>
+          </label>
+          <div style="display:flex;flex-direction:column;gap:8px;">
+            <div>
+              <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:2px;">
+                <label class="field-label" for="rig-preset" style="margin:0;">Skeleton Preset <span class="help-q" tabindex="0" data-help-tip="rig-preset">?</span></label>
+                <div style="display:flex;gap:4px;">
+                  <button type="button" id="btn-rig-preset-save" class="mini-btn" data-help-tip="btn-rig-preset-save">Save Preset</button>
+                  <button type="button" id="btn-rig-preset-del" class="mini-btn hidden" title="Delete selected custom bone preset">×</button>
+                </div>
+              </div>
+              <select id="rig-preset" class="select-input">
+                <option value="biped" selected>Biped / Humanoid (21b)</option>
+                <option value="creature_tail">Humanoid + Tail (25b)</option>
+                <option value="humanoid_wings">Humanoid + Wings (27b)</option>
+                <option value="quadruped">Quadruped 4-Leg (21b)</option>
+                <option value="avian">Bird / Wyvern (19b)</option>
+                <option value="arachnid">Arachnid 8-Leg (29b)</option>
+                <option value="serpent">Serpent / Tentacle (10b)</option>
+                <option value="hand_right">Hand: Right (19b)</option>
+                <option value="hand_left">Hand: Left (19b)</option>
+                <option value="head_bust">Head / Bust (5b)</option>
+                <option value="prop_sockets">Prop: Grip &amp; Tip Sockets (3b)</option>
+                <option value="prop_hinge">Prop: Hinge / Lid (2b)</option>
+                <option value="prop_root">Prop: Single Root (1b)</option>
+                <option value="prop">Static / None</option>
+                <optgroup id="builtin-rig-presets-group" label="Starter Proportion Presets" class="hidden"></optgroup>
+                <optgroup id="custom-rig-presets-group" label="Saved Custom Presets" class="hidden"></optgroup>
+              </select>
+            </div>
+            <div class="rig-bp-card" id="rig-blueprint-card">
+              <div class="rbp-svg-wrap" id="rbp-svg-wrap"></div>
+              <div class="rbp-info">
+                <div class="rbp-title" id="rbp-title">Biped • 21 bones</div>
+                <div class="rbp-hint" id="rbp-hint">Humanoid • front-facing character</div>
+                <button type="button" id="btn-rbp-place3d" class="mini-btn rbp-btn" title="Preview &amp; drag joints directly on the 3D mesh before Auto-Rig">Place Joints in 3D</button>
+              </div>
+            </div>
+            <div>
+              <label class="field-label" for="rig-mode">Rig Engine <span class="help-q" tabindex="0" data-help-tip="rig-mode">?</span></label>
+              <select id="rig-mode" class="select-input">
+                <option value="blender_auto" selected>Blender Auto (CPU)</option>
+                <option value="unirig_worker">UniRig Worker (CUDA)</option>
+                <option value="none">None</option>
+              </select>
+            </div>
+          </div>
+          <div id="unirig-warn" class="inline-warn hidden"><strong>UniRig not configured</strong> (<code>TRIPOSG_UNIRIG_CMD</code> unset). Switch to <strong>Blender Auto (CPU)</strong> on Intel Arc / macOS / CPU.</div>
+          <label class="check-row">
+            <input id="opt-rig-normalize" type="checkbox" checked />
+            <span>Normalize before rigging <em>(ground Y=0 &amp; weld)</em></span>
+          </label>
+          <details class="sub-collapsible" id="rig-offsets-details">
+            <summary>
+              <span>Joint Offsets</span>
+              <span class="live-badge">Live 3D Guide</span>
+            </summary>
+            <div class="sub-collapsible-body">
+              <div class="lp-row">
+                <label for="rig-hip-offset"><span id="lbl-rig-hip">Hip / Pelvis Height</span> <span id="rig-hip-val">0.00</span></label>
+                <input id="rig-hip-offset" type="range" min="-0.15" max="0.15" step="0.01" value="0" />
+              </div>
+              <div class="lp-row">
+                <label for="rig-shoulder-offset">Shoulder / Neck Height <span id="rig-shoulder-off-val">0.00</span></label>
+                <input id="rig-shoulder-offset" type="range" min="-0.15" max="0.15" step="0.01" value="0" />
+              </div>
+              <div class="lp-row">
+                <label for="rig-shoulder-scale"><span id="lbl-rig-shoulder">Shoulder / Arm Width</span> <span id="rig-shoulder-val">1.00×</span></label>
+                <input id="rig-shoulder-scale" type="range" min="0.65" max="1.40" step="0.05" value="1" />
+              </div>
+              <div class="lp-row">
+                <label for="rig-leg-scale">Leg / Hip Span <span id="rig-leg-val">1.00×</span></label>
+                <input id="rig-leg-scale" type="range" min="0.65" max="1.50" step="0.05" value="1" />
+              </div>
+              <div class="lp-row">
+                <label for="rig-tail-pitch"><span id="lbl-rig-tail">Tail / Abdomen Pitch</span> <span id="rig-tail-val">0.00</span></label>
+                <input id="rig-tail-pitch" type="range" min="-0.45" max="0.45" step="0.05" value="0" />
+              </div>
+              <div class="offsets-foot">
+                <span class="hint">Preview updates live in 3D</span>
+                <button type="button" id="btn-reset-rig-offsets" class="mini-btn">Reset</button>
+              </div>
+            </div>
+          </details>
+          <button id="btn-rig" class="btn btn-secondary" disabled data-help-tip="btn-rig">Apply Auto-Rig</button>
+        </div>
+      </details>
+
+      <details class="panel collapsible" open>
+        <summary><span>Auto-Animate (glTF Clips)</span><span id="anim-status-badge" class="sum-badge">OFF</span></summary>
+        <div class="collapsible-body">
+          <label class="check-row chain-toggle">
+            <input id="opt-chain-anim" type="checkbox" checked />
+            <span>Run automatically after Rig</span>
+          </label>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:2px;">
+            <span class="hint" style="font-size:10px;">Procedural Clips (0 MB)</span>
+            <div style="display:flex;gap:4px;">
+              <button type="button" id="btn-clips-core" class="mini-btn" title="Select core locomotion &amp; combat clips">Core</button>
+              <button type="button" id="btn-clips-all" class="mini-btn" title="Select all compatible clips for this rig">All</button>
+            </div>
+          </div>
+          <div class="anim-clip-grid" id="anim-clips-grid">
+            <label><input type="checkbox" value="Idle" checked /> Idle</label>
+            <label><input type="checkbox" value="Walk" checked /> Walk</label>
+            <label><input type="checkbox" value="Run" checked /> Run</label>
+            <label><input type="checkbox" value="Zombie_Walk" /> Zombie</label>
+            <label><input type="checkbox" value="Attack" checked /> Attack</label>
+            <label><input type="checkbox" value="Heavy_Attack" /> Heavy Atk</label>
+            <label><input type="checkbox" value="Block" /> Block</label>
+            <label><input type="checkbox" value="Dodge_Roll" /> Dodge Roll</label>
+            <label><input type="checkbox" value="Jump" /> Jump</label>
+            <label><input type="checkbox" value="Crouch" /> Crouch</label>
+            <label><input type="checkbox" value="Crouch_Walk" /> Crouch Walk</label>
+            <label><input type="checkbox" value="Sneak" /> Sneak</label>
+            <label><input type="checkbox" value="Roar" /> Roar</label>
+            <label><input type="checkbox" value="Cast_Spell" /> Cast Spell</label>
+            <label><input type="checkbox" value="Wave" /> Wave</label>
+            <label><input type="checkbox" value="Dance" /> Dance</label>
+            <label><input type="checkbox" value="Sit" /> Sit</label>
+            <label><input type="checkbox" value="Swim" /> Swim</label>
+            <label><input type="checkbox" value="Interact" /> Interact</label>
+            <label><input type="checkbox" value="Hit" checked /> Hit</label>
+            <label><input type="checkbox" value="Death" checked /> Death</label>
+            <label><input type="checkbox" value="Fly" /> Fly</label>
+            <label><input type="checkbox" value="Tail_Wag" /> Tail Wag</label>
+            <label><input type="checkbox" value="Slither" /> Slither</label>
+            <label><input type="checkbox" value="Open" /> Open</label>
+            <label><input type="checkbox" value="Float_Spin" /> Float Spin</label>
+            <label><input type="checkbox" value="Hand_Idle" /> Hand Idle</label>
+            <label><input type="checkbox" value="Grip_Handle" /> Grip Handle</label>
+            <label><input type="checkbox" value="Grip_Trigger" /> Grip Trigger</label>
+            <label><input type="checkbox" value="Grip_Pistol" /> Grip Pistol</label>
+            <label><input type="checkbox" value="Grip_Sword" /> Grip Sword</label>
+            <label><input type="checkbox" value="Grip_Torch" /> Grip Torch</label>
+            <label><input type="checkbox" value="Grip_TwoHanded" /> Grip 2H</label>
+            <label><input type="checkbox" value="Fist" /> Fist</label>
+            <label><input type="checkbox" value="Open_Spread" /> Open Spread</label>
+            <label><input type="checkbox" value="Point" /> Point</label>
+            <label><input type="checkbox" value="Pinch" /> Pinch</label>
+            <label><input type="checkbox" value="Talk" /> Talk</label>
+            <label><input type="checkbox" value="Nod" /> Nod</label>
+            <label><input type="checkbox" value="Look_Around" /> Look Around</label>
+            <label><input type="checkbox" value="Open_Wide" /> Open Wide</label>
+          </div>
+          <div class="ext-anim-row">
+            <input type="file" id="file-ext-anim" accept=".glb,.gltf,.fbx" hidden />
+            <button type="button" id="btn-pick-ext-anim" class="mini-btn">+ File</button>
+            <button type="button" id="btn-open-anim-lib" class="mini-btn btn-anim-lib" data-help-tip="btn-anim-lib">CC0 Library</button>
+            <span id="ext-anim-name" class="ext-anim-name">Optional CC0 clip</span>
+            <button type="button" id="clear-ext-anim" class="mini-btn hidden" title="Clear clip">×</button>
+          </div>
+          <label class="check-row">
+            <input id="opt-anim-inplace" type="checkbox" checked />
+            <span>In-place root lock</span>
+          </label>
+          <button id="btn-animate" class="btn btn-secondary" disabled data-help-tip="btn-animate">Bake Animations</button>
+        </div>
+      </details>
+    </aside>
   </div>
 
   <div class="modal hidden" id="atlas-modal">
     <div class="modal-card">
       <div class="modal-head">
         <span>Texture Atlas Preview</span>
-        <div>
+        <div style="display:flex;gap:6px;align-items:center;">
+          <input type="file" id="file-import-atlas" accept="image/*" hidden />
+          <button type="button" id="btn-import-atlas" class="btn btn-secondary btn-sm" style="width:auto;padding:4px 9px;" title="Replace atlas.png &amp; update 3D GLBs in place (~0.05s)">Import PNG</button>
+          <a id="atlas-uv-wire-link" class="btn btn-ghost btn-sm" download data-help-tip="atlas-uv-wire-link">UV Wireframe</a>
           <a id="atlas-download-link" class="btn btn-ghost btn-sm" download>Save PNG</a>
           <button type="button" id="btn-close-atlas" class="mini-btn">×</button>
         </div>
@@ -787,8 +856,28 @@
           <button type="button" class="seg-btn" data-map="normal_atlas">Normal</button>
           <button type="button" class="seg-btn" data-map="roughness_atlas">Roughness</button>
           <button type="button" class="seg-btn" data-map="metallic_atlas">Metallic</button>
+          <button type="button" class="seg-btn" data-map="paint">Paint / Fix Seams</button>
         </div>
         <img id="atlas-modal-img" class="atlas-img" alt="Texture atlas" />
+        <div id="atlas-paint-panel" class="atlas-paint-panel hidden">
+          <div class="tp-toolbar">
+            <div class="seg-group" id="tp-tools">
+              <button type="button" class="seg-btn active" data-tool="brush">Brush</button>
+              <button type="button" class="seg-btn" data-tool="soften">Soften</button>
+              <button type="button" class="seg-btn" data-tool="pick">Pick (Alt)</button>
+            </div>
+            <input type="color" id="tp-color" value="#d97834" title="Brush color" class="tp-color" />
+            <label class="tp-slider">Size <span id="tp-size-val">18px</span><input type="range" id="tp-size" min="2" max="80" value="18" /></label>
+            <label class="tp-slider">Alpha <span id="tp-alpha-val">85%</span><input type="range" id="tp-alpha" min="10" max="100" value="85" /></label>
+            <button type="button" id="btn-tp-undo" class="mini-btn" disabled title="Undo">↩</button>
+            <button type="button" id="btn-tp-redo" class="mini-btn" disabled title="Redo">↪</button>
+            <button type="button" id="btn-tp-save" class="btn btn-primary btn-sm" style="width:auto;padding:5px 12px;">Save &amp; Update 3D</button>
+          </div>
+          <div class="tp-canvas-wrap">
+            <canvas id="atlas-paint-canvas" class="tp-canvas"></canvas>
+          </div>
+          <div class="hint" style="font-size:10.5px;">Tip: Hold <strong>Alt</strong> (or click <em>Pick</em>) to eyedrop fur/cloth color, then dab or <em>Soften</em> right over seam lines. Updates <code>atlas.png</code> &amp; GLBs in place (~0.05s).</div>
+        </div>
       </div>
     </div>
   </div>
@@ -906,14 +995,22 @@
           </div>
           <div class="two-col">
             <div>
+              <label class="field-label" for="mv-quality">Quality / Speed</label>
+              <select id="mv-quality" class="select-input">
+                <option value="fast">Fast (16 steps)</option>
+                <option value="balanced" selected>Balanced (20 steps)</option>
+                <option value="quality">Quality (28 steps)</option>
+              </select>
+            </div>
+            <div>
               <label class="field-label" for="mv-seed">Seed</label>
               <input id="mv-seed" class="text-input" type="number" value="42" />
             </div>
-            <label class="check-row" style="align-self:end;font-size:11px;">
-              <input id="mv-overwrite" type="checkbox" />
-              <span>Overwrite filled slots</span>
-            </label>
           </div>
+          <label class="check-row" style="font-size:11px;">
+            <input id="mv-overwrite" type="checkbox" />
+            <span>Overwrite filled slots</span>
+          </label>
           <button type="button" id="btn-mv-run" class="btn btn-primary btn-sm" style="padding:7px 14px;">Generate Side / Back Views</button>
         </div>
       </div>
@@ -955,6 +1052,168 @@
           <button type="button" id="btn-rp-cancel" class="btn btn-ghost btn-sm">Cancel</button>
           <button type="button" id="btn-rp-save" class="btn btn-primary btn-sm" style="width:auto;padding:6px 14px;">Save Preset</button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal hidden" id="settings-modal">
+    <div class="modal-card modal-card-lg">
+      <div class="modal-head">
+        <span>Settings, Defaults &amp; Cache</span>
+        <button type="button" id="btn-close-settings" class="mini-btn">×</button>
+      </div>
+      <div class="modal-body" style="display:flex;flex-direction:column;align-items:stretch;gap:12px;">
+        <div class="two-col">
+          <div>
+            <label class="field-label" for="set-weights-dir">Weights Folder (~8 GB)</label>
+            <input id="set-weights-dir" class="text-input" type="text" placeholder="Path to weights folder..." />
+          </div>
+          <div>
+            <label class="field-label" for="set-output-dir">Saved Assets Folder</label>
+            <input id="set-output-dir" class="text-input" type="text" placeholder="Path to saved assets folder..." />
+          </div>
+        </div>
+        <div class="two-col">
+          <div>
+            <label class="field-label" for="set-device">Compute Device (restart applies)</label>
+            <select id="set-device" class="select-input">
+              <option value="auto">Auto</option>
+              <option value="cuda">NVIDIA CUDA</option>
+              <option value="xpu">Intel Arc XPU</option>
+              <option value="mps">Apple Silicon MPS</option>
+              <option value="cpu">CPU</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="set-blender-bin">Blender Executable</label>
+            <input id="set-blender-bin" class="text-input" type="text" placeholder="Auto-detected if blank" />
+          </div>
+        </div>
+        <div class="three-col">
+          <div>
+            <label class="field-label" for="set-pref-style">Default Style</label>
+            <select id="set-pref-style" class="select-input">
+              <option value="pbr_clean">Modern PBR</option>
+              <option value="hd_sculpt">HD Sculpt</option>
+              <option value="stylized">Stylized Matte</option>
+              <option value="lowpoly_flat">Low-Poly Flat</option>
+              <option value="ps1_retro">Retro PS1</option>
+              <option value="pixel_3d">Pixel 3D</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="set-pref-faces">Default Tris</label>
+            <input id="set-pref-faces" class="text-input" type="number" min="400" max="25000" value="8000" />
+          </div>
+          <div>
+            <label class="field-label" for="set-pref-mvq">AI Views Quality</label>
+            <select id="set-pref-mvq" class="select-input">
+              <option value="fast">Fast (16)</option>
+              <option value="balanced">Balanced (20)</option>
+              <option value="quality">Quality (28)</option>
+            </select>
+          </div>
+        </div>
+        <label class="check-row" style="font-size:11.5px;">
+          <input id="set-pref-mirror-side" type="checkbox" checked />
+          <span>Auto-mirror single side view (<code>LEFT ↔ RIGHT</code>) inside <strong>Seamless Blend</strong></span>
+        </label>
+        <div class="cache-panel">
+          <div class="panel-head" style="margin-bottom:4px;"><span>DISK &amp; CACHE USAGE</span><span id="cache-total-hint" class="hint">—</span></div>
+          <div id="cache-rows" class="cache-rows"></div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px;">
+            <button type="button" id="btn-clean-fp32" class="btn btn-secondary btn-sm" style="width:auto;padding:6px 12px;">Clean redundant fp32 SDXL</button>
+            <button type="button" id="btn-clean-bria" class="btn btn-secondary btn-sm" style="width:auto;padding:6px 12px;">Clean unused bria-rmbg</button>
+            <button type="button" id="btn-clean-tmp" class="btn btn-ghost btn-sm">Clean .tmp</button>
+          </div>
+        </div>
+        <div style="display:flex;gap:8px;justify-content:flex-end;">
+          <button type="button" id="btn-settings-cancel" class="btn btn-ghost btn-sm">Cancel</button>
+          <button type="button" id="btn-settings-save" class="btn btn-primary btn-sm" style="width:auto;padding:6px 16px;">Save Settings</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal hidden" id="export-modal">
+    <div class="modal-card modal-card-sm">
+      <div class="modal-head">
+        <span>Export Game Pack (.zip)</span>
+        <button type="button" id="btn-close-export" class="mini-btn">×</button>
+      </div>
+      <div class="modal-body" style="display:flex;flex-direction:column;align-items:stretch;gap:10px;">
+        <div style="font-size:11.5px;color:var(--muted);line-height:1.4;">Bundles <code>LOD0 / LOD1 / LOD2</code>, convex hull collider, PBR textures, and engine-specific import guides.</div>
+        <div>
+          <label class="field-label" for="export-engine">Target Engine Profile</label>
+          <select id="export-engine" class="select-input">
+            <option value="godot4">Godot 4 (BoneMap .tres + -convcolonly)</option>
+            <option value="unity">Unity (Humanoid JSON + glTFast guide)</option>
+            <option value="unreal">Unreal Engine 5 (UCX + cm guide)</option>
+            <option value="generic">Generic glTF / Web (Three.js)</option>
+          </select>
+        </div>
+        <div style="display:flex;gap:8px;justify-content:flex-end;">
+          <button type="button" id="btn-export-cancel" class="btn btn-ghost btn-sm">Cancel</button>
+          <button type="button" id="btn-export-confirm" class="btn btn-primary btn-sm" style="width:auto;padding:6px 16px;">Build &amp; Download ZIP</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal hidden" id="refsheet-modal">
+    <div class="modal-card modal-card-lg">
+      <div class="modal-head">
+        <span>4-View Sheet — Nano Banana / Photoshop Round-Trip</span>
+        <button type="button" id="btn-close-refsheet" class="mini-btn">×</button>
+      </div>
+      <div class="modal-body" style="display:flex;flex-direction:column;align-items:stretch;gap:10px;">
+        <div style="display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap;">
+          <div class="seg-group" id="rs-mode-tabs">
+            <button type="button" class="seg-btn active" data-mode="textured">Textured (exact colors)</button>
+            <button type="button" class="seg-btn" data-mode="clay">Clay Silhouette</button>
+          </div>
+          <div style="display:flex;gap:6px;">
+            <button type="button" id="btn-rs-copy-prompt" class="btn btn-secondary btn-sm" style="width:auto;padding:6px 10px;">Copy Prompt</button>
+            <a id="rs-download-link" class="btn btn-primary btn-sm" style="width:auto;padding:6px 12px;text-decoration:none;" download>Download 4-View PNG</a>
+          </div>
+        </div>
+        <img id="rs-preview-img" class="atlas-img" style="align-self:center;width:380px;height:380px;max-width:100%;object-fit:contain;background:#fff;border-radius:8px;" alt="4-View orthographic sheet" />
+        <div class="dropzone" id="drop-refsheet" style="height:76px;padding:8px;">
+          <input type="file" id="file-refsheet" accept="image/*" hidden />
+          <div class="drop-empty">
+            <div class="drop-title">Drop Repainted 4-View Sheet Here (2×2 PNG/JPG)</div>
+            <div class="drop-sub">Auto-slices FRONT / BACK / LEFT / RIGHT pixel-locked to your 3D mesh</div>
+          </div>
+        </div>
+        <label class="check-row" style="font-size:11.5px;">
+          <input id="rs-auto-rebake" type="checkbox" checked />
+          <span>Automatically <strong>Re-Bake</strong> with <strong>Seamless Blend</strong> after import (~4s)</span>
+        </label>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal hidden" id="anim-lib-modal">
+    <div class="modal-card modal-card-lg">
+      <div class="modal-head">
+        <span>CC0 Animation Library (1-Click Drop)</span>
+        <button type="button" id="btn-close-anim-lib" class="mini-btn">×</button>
+      </div>
+      <div class="modal-body" style="display:flex;flex-direction:column;align-items:stretch;gap:10px;">
+        <div class="dropzone" id="drop-anim-lib" style="height:82px;padding:8px;">
+          <input type="file" id="file-anim-lib" accept=".zip,.glb,.gltf,.fbx" hidden />
+          <div class="drop-empty">
+            <div class="drop-title">Drop any CC0 Pack <code>.zip</code> or <code>.glb / .gltf / .fbx</code> here</div>
+            <div class="drop-sub">Auto-extracts into <code>anim_library/</code> • Single clip drops auto-select for instant Bake</div>
+          </div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <input id="anim-lib-filter" class="text-input" type="text" placeholder="Filter installed clips (e.g. sword, zombie, roll, idle)..." style="flex:1;" />
+          <span id="anim-lib-count" class="hint" style="white-space:nowrap;">0 clips</span>
+        </div>
+        <div id="anim-lib-clips" class="anim-lib-clips"></div>
+        <div class="inspector-sublabel" style="margin-top:2px;">Free CC0 Packs — Download ZIP &amp; Drop Above</div>
+        <div id="anim-lib-packs" class="anim-lib-packs"></div>
       </div>
     </div>
   </div>

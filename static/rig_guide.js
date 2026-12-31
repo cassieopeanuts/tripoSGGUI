@@ -615,6 +615,22 @@ function updateRigGuideHud() {
   if (lbl && !guideHoverHandle && !guideDragHandle) {
     lbl.textContent = 'Drag any joint dot to move • Right-click dot to reset';
   }
+  const hasRig = !!state.selectedModel?.has_rigged;
+  const applyBtn = $('btn-rgh-apply');
+  const applyAnimBtn = $('btn-rgh-apply-anim');
+  if (applyBtn) {
+    applyBtn.textContent = hasRig ? 'Apply & Re-Rig' : 'Apply Auto-Rig';
+    applyBtn.disabled = !state.selectedModel || !(state.selectedModel.has_baked || state.selectedModel.has_raw) || state.jobRunning;
+  }
+  if (applyAnimBtn) {
+    applyAnimBtn.textContent = hasRig ? 'Rig & Re-Animate' : 'Rig & Animate';
+    applyAnimBtn.disabled = !state.selectedModel || !(state.selectedModel.has_baked || state.selectedModel.has_raw) || state.jobRunning;
+  }
+  const placeBtn = $('btn-rbp-place3d');
+  if (placeBtn) {
+    placeBtn.classList.toggle('active', state.showRigGuide);
+    placeBtn.textContent = state.showRigGuide ? 'Hide 3D Guide' : 'Place Joints in 3D';
+  }
 }
 
 function refreshGuideLinesOnly() {
@@ -1067,7 +1083,11 @@ function setRigGuideVisible(on) {
   const btn = $('btn-rig-guide');
   if (btn) btn.classList.toggle('active', state.showRigGuide);
   if (state.showRigGuide) {
-    // Pause moving clips & hide overlapping SkeletonHelper so Rig Guide dots sit accurately on the mesh
+    // Pause autoSpin, clip playback & hide overlapping SkeletonHelper so Rig Guide dots sit accurately on the mesh
+    if (state.autoSpin) {
+      state.autoSpin = false;
+      $('btn-autospin')?.classList.remove('active');
+    }
     if (state.mixer && state.activeAction) {
       state.animPlaying = false;
       state.activeAction.time = 0;

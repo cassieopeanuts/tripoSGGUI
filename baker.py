@@ -222,6 +222,47 @@ def _should_flip_back(front_path: Path, back_path: Path, remove_holes: bool = Tr
     return res
 
 
+def _check_side_alignment(front_path: Path, side_path: Path, label: str, remove_holes: bool = True, erode_px: int = 1) -> Dict[str, Any]:
+    """Compare a side view's cropped vertical framing against Front and warn on major mismatch."""
+    import numpy as np
+
+    _, ffg = _extract_fg_mask(front_path, remove_holes=remove_holes, erode_px=erode_px)
+    _, sfg = _extract_fg_mask(side_path, remove_holes=remove_holes, erode_px=erode_px)
+    if not ffg.any() or not sfg.any():
+        return {"ok": False, "label": label, "warning": "Empty foreground mask"}
+
+    f_ys, f_xs = np.nonzero(ffg)
+    s_ys, s_xs = np.nonzero(sfg)
+    f_h = max(1.0, float(f_ys.max() - f_ys.min() + 1))
+    s_h = max(1.0, float(s_ys.max() - s_ys.min() + 1))
+    f_w = max(1.0, float(f_xs.max() - f_xs.min() + 1))
+    s_w = max(1.0, float(s_xs.max() - s_xs.min() + 1))
+    f_cy = float(f_ys.mean()) / max(1.0, float(ffg.shape[0]))
+    s_cy = float(s_ys.mean()) / max(1.0, float(sfg.shape[0]))
+    h_frac_f = f_h / max(1.0, float(ffg.shape[0]))
+    h_frac_s = s_h / max(1.0, float(sfg.shape[0]))
+    cy_delta = abs(f_cy - s_cy)
+    h_ratio = h_frac_s / max(1e-3, h_frac_f)
+    aspect_ratio = (s_w / s_h) / max(1e-3, (f_w / f_h))
+    warn = ""
+    if h_ratio < 0.72 or h_ratio > 1.38:
+        warn = f"height ratio {h_ratio:.2f}x vs FRONT"
+    elif cy_delta > 0.14:
+        warn = f"vertical center drift {cy_delta:.2f} vs FRONT"
+    if warn:
+        print(f"[BAKE] Side alignment warning ({label.upper()}): {warn} (aspect={aspect_ratio:.2f}x)", flush=True)
+    else:
+        print(f"[BAKE] Side alignment OK ({label.upper()}): h_ratio={h_ratio:.2f}x, cy_delta={cy_delta:.2f}", flush=True)
+    return {
+        "ok": not warn,
+        "label": label,
+        "h_ratio": round(h_ratio, 3),
+        "cy_delta": round(cy_delta, 3),
+        "aspect_ratio": round(aspect_ratio, 3),
+        "warning": warn,
+    }
+
+
 def _prepare_ortho_bleed(
     img_path: Path,
     out_path: Path,
@@ -806,19 +847,80 @@ def _build_seamless_blend_atlas(
     tnz = np.clip((tri_pos[..., 2] - bmin[2]) / span[2], 0.0, 1.0)
 
     has_side = ("left" in view_paths) or ("right" in view_paths)
-    Z = 256
+    Z = 384
 
-    def _build_zbuf(tu: np.ndarray, tv: np.ndarray, td: np.ndarray) -> np.ndarray:
+    def _build_zbuf(tu: np.ndarray, tv: np.ndarray, td: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         # Fast painter's-order back-to-front orthographic depth buffer (smallest td = closest)
+        # Also returns winning triangle ID so curved triangles NEVER falsely self-occlude!
         order = np.argsort(-td.mean(axis=1))
         zbuf = np.ones((Z, Z), dtype=np.float32)
+        ztri = np.full((Z, Z), -1, dtype=np.int32)
         pts = np.empty((T, 3, 2), dtype=np.int32)
         pts[..., 0] = np.clip(np.rint(tu * (Z - 1)), 0, Z - 1).astype(np.int32)
         pts[..., 1] = np.clip(np.rint(tv * (Z - 1)), 0, Z - 1).astype(np.int32)
         dmean = td.mean(axis=1).astype(np.float32)
         for ti in order:
             cv2.fillConvexPoly(zbuf, pts[ti], float(dmean[ti]))
-        return zbuf
+            cv2.fillConvexPoly(ztri, pts[ti], int(ti))
+        return zbuf, ztri
+
+    def _fit_silhouette_shift(
+        zbuf_arr: np.ndarray,
+        fg_mask_u8: np.ndarray,
+        view_name: str,
+    ) -> Tuple[float, float, float]:
+        """Coarse-to-fine IoU fit mapping (u,v) -> aligned input (u_in, v_in).
+
+        Snaps slightly drifted Nano Banana / AI-generated side & back views back onto
+        the real 3D mesh silhouette (paws, ears, scarf, tail) in ~0.06s.
+        Returns (scale, dx_norm, dy_norm) where u_in = (u - 0.5) / s + 0.5 - dx_norm.
+        """
+        M = 96
+        target = cv2.resize((zbuf_arr < 0.999).astype(np.uint8), (M, M), interpolation=cv2.INTER_NEAREST) > 0
+        src = cv2.resize((fg_mask_u8 > 127).astype(np.uint8), (M, M), interpolation=cv2.INTER_NEAREST)
+        t_area = int(target.sum())
+        s_area = int(src.sum())
+        if t_area < 20 or s_area < int(0.06 * M * M) or s_area > int(0.96 * M * M):
+            return (1.0, 0.0, 0.0)
+
+        def _iou(s: float, dx: float, dy: float) -> float:
+            c = (M - 1) * 0.5
+            mat = np.array([[s, 0.0, c * (1.0 - s) + dx], [0.0, s, c * (1.0 - s) + dy]], dtype=np.float32)
+            warped = cv2.warpAffine(src, mat, (M, M), flags=cv2.INTER_NEAREST, borderValue=0) > 0
+            inter = int((target & warped).sum())
+            union = int((target | warped).sum())
+            return float(inter) / max(1, union)
+
+        base_iou = _iou(1.0, 0.0, 0.0)
+        if base_iou >= 0.89:
+            return (1.0, 0.0, 0.0)
+
+        best_iou, best_s, best_dx, best_dy = base_iou, 1.0, 0.0, 0.0
+        # Coarse search (bounded so genuinely mismatched views never blow up)
+        for s in (0.90, 0.95, 1.00, 1.05, 1.10, 1.15):
+            for dy in range(-10, 11, 2):
+                for dx in range(-14, 15, 2):
+                    sc = _iou(s, float(dx), float(dy))
+                    if sc > best_iou:
+                        best_iou, best_s, best_dx, best_dy = sc, s, float(dx), float(dy)
+        # Fine 1px refine around best
+        s0, dx0, dy0 = best_s, best_dx, best_dy
+        for ds in (-0.025, 0.0, 0.025):
+            s = max(0.86, min(1.18, s0 + ds))
+            for dy in (dy0 - 1.0, dy0, dy0 + 1.0):
+                for dx in (dx0 - 1.0, dx0, dx0 + 1.0):
+                    sc = _iou(s, dx, dy)
+                    if sc > best_iou:
+                        best_iou, best_s, best_dx, best_dy = sc, s, dx, dy
+
+        if best_iou < base_iou + 0.03:
+            return (1.0, 0.0, 0.0)
+        print(
+            f"[BAKE] Auto-aligned {view_name.upper()} silhouette: "
+            f"IoU {base_iou:.3f} -> {best_iou:.3f} (scale={best_s:.2f}, dx={best_dx/M:+.3f}, dy={best_dy/M:+.3f})",
+            flush=True,
+        )
+        return (best_s, best_dx / float(M), best_dy / float(M))
 
     # View specs: (name, outward_cam_dir, u_tex, v_tex, depth_tex, tu_tri, tv_tri, td_tri)
     specs = [
@@ -833,8 +935,8 @@ def _build_seamless_blend_atlas(
     accum_w = np.zeros((len(xs),), dtype=np.float32)
     best_vis_dot = np.full((len(xs),), -1.0, dtype=np.float32)
     min_edge_dist = np.full((len(xs),), 999.0, dtype=np.float32)
-    dot_floor = 0.22 if not has_side else 0.06
-    power = 3.2 if not has_side else 4.0
+    dot_floor = 0.22 if not has_side else 0.04
+    power = 3.2 if not has_side else 5.5
 
     for name, cdir, u_v, v_v, d_v, tu_t, tv_t, td_t in specs:
         vp = view_paths.get(name)
@@ -842,8 +944,29 @@ def _build_seamless_blend_atlas(
             continue
         v_img = np.asarray(Image.open(vp).convert("RGB"), dtype=np.uint8)
         vh, vw = v_img.shape[:2]
-        fx = np.clip(u_v * (vw - 1), 0.0, float(vw - 1))
-        fy = np.clip(v_v * (vh - 1), 0.0, float(vh - 1))
+
+        raw_dot = nrm @ cdir
+        zbuf, ztri = _build_zbuf(tu_t, tv_t, td_t)
+
+        # Load silhouette mask early so we can snap slightly drifted side/back views to 3D geometry
+        fg_m_full: Optional[np.ndarray] = None
+        mp = (view_masks or {}).get(name)
+        if mp and Path(mp).is_file():
+            m_arr = np.asarray(Image.open(mp).convert("L"), dtype=np.uint8)
+            if m_arr.shape[:2] != (vh, vw):
+                m_arr = cv2.resize(m_arr, (vw, vh), interpolation=cv2.INTER_NEAREST)
+            fg_m_full = (m_arr > 127).astype(np.uint8)
+
+        # Snap BACK/LEFT/RIGHT gently onto the 3D silhouette (never shifts FRONT)
+        u_samp, v_samp = u_v, v_v
+        if name in ("left", "right", "back") and fg_m_full is not None:
+            sc_a, dx_a, dy_a = _fit_silhouette_shift(zbuf, fg_m_full * 255, name)
+            if sc_a != 1.0 or dx_a != 0.0 or dy_a != 0.0:
+                u_samp = (u_v - 0.5) / sc_a + 0.5 - dx_a
+                v_samp = (v_v - 0.5) / sc_a + 0.5 - dy_a
+
+        fx = np.clip(u_samp * (vw - 1), 0.0, float(vw - 1))
+        fy = np.clip(v_samp * (vh - 1), 0.0, float(vh - 1))
         x0 = fx.astype(np.int32)
         y0 = fy.astype(np.int32)
         x1 = np.minimum(x0 + 1, vw - 1)
@@ -860,28 +983,31 @@ def _build_seamless_blend_atlas(
         # Compute distance inside the 2D silhouette mask so outer contour ink lines
         # get downweighted on side-facing geometry (never erasing front/back details!).
         edge_d_sample: Optional[np.ndarray] = None
-        mp = (view_masks or {}).get(name)
-        if mp and Path(mp).is_file():
-            m_arr = np.asarray(Image.open(mp).convert("L"), dtype=np.uint8)
-            if m_arr.shape[:2] != (vh, vw):
-                m_arr = cv2.resize(m_arr, (vw, vh), interpolation=cv2.INTER_NEAREST)
-            fg_m = (m_arr > 127).astype(np.uint8)
-            dist_in = cv2.distanceTransform(fg_m, cv2.DIST_L2, 5)
+        if fg_m_full is not None:
+            dist_in = cv2.distanceTransform(fg_m_full, cv2.DIST_L2, 5)
             # Normalize to 512px reference so outline rejection is resolution-independent
             dist_norm = dist_in * (512.0 / max(1.0, float(max(vh, vw))))
             edge_d_sample = dist_norm[y0, x0]
 
-        raw_dot = nrm @ cdir
-        zbuf = _build_zbuf(tu_t, tv_t, td_t)
         zy = np.clip(np.rint(v_v * (Z - 1)).astype(np.int32), 0, Z - 1)
         zx = np.clip(np.rint(u_v * (Z - 1)).astype(np.int32), 0, Z - 1)
-        # Tighter bias prevents back-facing ear/limb tips from peeking onto front forehead/chest
-        vis = (d_v <= zbuf[zy, zx] + 0.038).astype(np.float32)
+        # Slightly expand foreground occluder depth by 2 Z-buffer px so thin 1px white arm/paw
+        # silhouette rims never print onto ribcages right alongside or behind limbs!
+        zbuf_occ = cv2.erode(zbuf, np.ones((5, 5), np.uint8), iterations=1)
+        z_ref = np.where(zbuf_occ[zy, zx] + 0.03 < d_v, zbuf_occ[zy, zx], zbuf[zy, zx])
+        z_diff = d_v - z_ref
+        t_vis = np.clip((0.032 - z_diff) / (0.032 - 0.008), 0.0, 1.0)
+        vis = np.where(ztri[zy, zx] == tids, 1.0, t_vis * t_vis * (3.0 - 2.0 * t_vis)).astype(np.float32)
 
-        eff_dot = np.where(vis > 0.5, raw_dot, raw_dot - 0.5)
+        # Strict zero-occlusion when 4 views exist (eliminates ghost second paw on ribs behind arms!);
+        # on Front+Back-only models keep a tiny fallback so curved muscle/hip sides never turn into confetti holes.
+        if has_side:
+            eff_dot = np.where(vis > 0.25, raw_dot, -1.0)
+            w = np.power(np.maximum(0.0, raw_dot + dot_floor), power) * vis
+        else:
+            eff_dot = np.where(vis > 0.25, raw_dot, raw_dot - 0.35)
+            w = np.power(np.maximum(0.0, raw_dot + dot_floor), power) * (0.04 + 0.96 * vis)
         best_vis_dot = np.maximum(best_vis_dot, eff_dot)
-
-        w = np.power(np.maximum(0.0, raw_dot + dot_floor), power) * (0.03 + 0.97 * vis)
         if edge_d_sample is not None and not has_side:
             edge_ok = np.clip((edge_d_sample - 2.0) / 5.0, 0.0, 1.0)
             front_keep = np.clip((raw_dot - 0.42) / 0.25, 0.0, 1.0)
@@ -892,26 +1018,39 @@ def _build_seamless_blend_atlas(
         accum_rgb += sampled * w[:, None]
         accum_w += w
 
-    blended = np.clip(accum_rgb / np.maximum(1e-6, accum_w[:, None]), 0.0, 255.0).astype(np.uint8)
+    occluded_px = (accum_w < 1e-4)
+    blended = np.where(
+        occluded_px[:, None],
+        0.0,
+        accum_rgb / np.maximum(1e-6, accum_w[:, None]),
+    )
+    blended = np.clip(blended, 0.0, 255.0).astype(np.uint8)
 
     atlas = np.zeros((H, W, 3), dtype=np.uint8)
     cov = np.zeros((H, W), dtype=bool)
+    cov_vis = np.zeros((H, W), dtype=bool)
     atlas[ys, xs] = blended
     cov[ys, xs] = True
+    cov_vis[ys[~occluded_px], xs[~occluded_px]] = True
 
-    # Voronoi-pad uncovered UV gutters BEFORE seam inpainting so dark gutters never bleed in
+    # Voronoi-pad uncovered UV gutters AND strictly occluded ribcage/armpit pixels
+    # from the nearest VISIBLE fur/cloth color (zero ghost second-paw bleed!).
+    inv_vis = (~cov_vis).astype(np.uint8)
     inv_cov = (~cov).astype(np.uint8)
+    dist_cov = None
     if inv_cov.any():
-        _, labels = cv2.distanceTransformWithLabels(inv_cov, cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL)
+        dist_cov, _ = cv2.distanceTransformWithLabels(inv_cov, cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL)
+    if inv_vis.any() and cov_vis.any():
+        _, labels = cv2.distanceTransformWithLabels(inv_vis, cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL)
         lut = np.zeros((int(labels.max()) + 1, 3), dtype=np.uint8)
-        lut[labels[cov]] = atlas[cov]
+        lut[labels[cov_vis]] = atlas[cov_vis]
         atlas = lut[labels]
 
-    # Bridge grazing side-seam strips AND side-facing 2D ink contour lines with Telea inpainting
-    # so Front+Back-only models wrap cleanly in matching fur/cloth/leather colors.
+    # Bridge grazing side-seam strips, occluded armpit/ribcage spots, AND side-facing 2D ink contour lines
+    # with Telea inpainting so hidden spots wrap cleanly in matching fur/cloth/leather colors.
     graze_thresh = 0.34 if not has_side else 0.14
     fade_end = 0.48 if not has_side else 0.24
-    graze_px = (best_vis_dot < graze_thresh) | ((not has_side) & (min_edge_dist < 4.5))
+    graze_px = occluded_px | (best_vis_dot < graze_thresh) | ((not has_side) & (min_edge_dist < 4.5))
     if graze_px.any() and (~graze_px).any():
         graze_mask = np.zeros((H, W), dtype=np.uint8)
         graze_mask[ys[graze_px], xs[graze_px]] = 255
@@ -927,12 +1066,17 @@ def _build_seamless_blend_atlas(
         cur_f = atlas[ys, xs].astype(np.float32)
         atlas[ys, xs] = np.clip(cur_f * (1.0 - alpha_v) + inpainted[ys, xs] * alpha_v, 0.0, 255.0).astype(np.uint8)
 
-        # Re-pad gutters cleanly after seam smoothing
+        # Re-pad gutters cleanly after seam smoothing (keep 10px dilation bleed, neutralize far empty gutters)
         if inv_cov.any():
-            _, labels = cv2.distanceTransformWithLabels(inv_cov, cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL)
+            dist_cov, labels = cv2.distanceTransformWithLabels(inv_cov, cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL)
             lut = np.zeros((int(labels.max()) + 1, 3), dtype=np.uint8)
             lut[labels[cov]] = atlas[cov]
             atlas = lut[labels]
+    if dist_cov is not None:
+        far_gutter = (~cov) & (dist_cov > 10.0)
+        if far_gutter.any():
+            bg_col = np.median(atlas[cov], axis=0).astype(np.uint8) if cov.any() else np.array([128, 128, 128], np.uint8)
+            atlas[far_gutter] = bg_col
 
     eff_style = style_name or ("ps1_retro" if ps1 else "pbr_clean")
     atlas = _apply_style_post(atlas, eff_style)
@@ -1097,7 +1241,11 @@ elif req_repair == "remesh":
 elif req_repair == "direct":
     repair_used = "direct"
 else:
-    if raw_fill < 0.08 or raw_nm > 100:
+    # Already-watertight meshes (like A-pose humanoids/monsters with raw_fill ~0.09-0.15)
+    # MUST skip SOLIDIFY + VOXEL remesh so thin fingers, claws, teeth & ears stay razor-sharp!
+    if raw_nm <= 16 and raw_fill >= 0.05:
+        repair_used = "direct"
+    elif raw_fill < 0.08 or raw_nm > 100:
         repair_used = "solid_full"
     elif raw_fill < 0.16:
         repair_used = "solid_thin"
@@ -1231,7 +1379,22 @@ if uv_mode == "blend" and cfg.get("blend_geom_npz"):
     bpy.context.view_layer.objects.active = obj
     bpy.ops.object.mode_set(mode="EDIT")
     bpy.ops.mesh.select_all(action="SELECT")
-    bpy.ops.uv.smart_project(angle_limit=math.radians(66.0), island_margin=0.008, scale_to_bounds=True)
+    # Adaptive Smart UV:
+    # - High-detail sculpts (>12k tris) or Front+Back-only use angle_limit=66° to keep large, cohesive
+    #   continuous muscle/armor islands instead of shattering into 2,000 confetti shards.
+    # - Smooth/low-poly 4-view models (<=12k tris) use angle_limit=48° so curved paws/ears never overlap.
+    n_raw_polys = len(obj.data.polygons)
+    has_side_cfg = bool(cfg.get("has_side", False))
+    use_tight_angle = has_side_cfg and (n_raw_polys <= 12000)
+    ang_deg = 48.0 if use_tight_angle else 66.0
+    pack_m = 0.003 if use_tight_angle else 0.005
+    bpy.ops.uv.smart_project(angle_limit=math.radians(ang_deg), island_margin=pack_m, scale_to_bounds=False)
+    try:
+        bpy.ops.uv.select_all(action="SELECT")
+        bpy.ops.uv.average_islands_scale()
+        bpy.ops.uv.pack_islands(rotate=False, margin=pack_m, scale=True, margin_method="SCALED")
+    except Exception:
+        pass
     bpy.ops.object.mode_set(mode="OBJECT")
     mesh = obj.data
     uv_layer = mesh.uv_layers.active.data
@@ -1599,6 +1762,7 @@ def project_bake(
     erode_px: int = 1,
     hole_fill: str = "voronoi",
     mesh_repair: str = "auto",
+    mirror_side: bool = True,
     on_line: Optional[Callable[[str], None]] = None,
     on_proc: Optional[Callable[[Optional[subprocess.Popen[str]]], None]] = None,
 ) -> Dict[str, Any]:
@@ -1660,19 +1824,49 @@ def project_bake(
         uv_rects = None
         blend_view_paths: Dict[str, Path] = {"front": front_bleed, "back": back_bleed}
         blend_view_masks: Dict[str, Path] = {"front": front_mask_p, "back": back_mask_p}
+        side_checks: List[Dict[str, Any]] = []
+        if left_p:
+            sc_l = _check_side_alignment(front_p, left_p, "left", remove_holes=eff_holes, erode_px=eff_erode)
+            side_checks.append(sc_l)
+            if on_line and sc_l.get("warning"):
+                on_line(f"[BAKE] Warning: LEFT view {sc_l['warning']}\n")
+        if right_p:
+            sc_r = _check_side_alignment(front_p, right_p, "right", remove_holes=eff_holes, erode_px=eff_erode)
+            side_checks.append(sc_r)
+            if on_line and sc_r.get("warning"):
+                on_line(f"[BAKE] Warning: RIGHT view {sc_r['warning']}\n")
         if use_blend_mode:
-            if left_p:
-                left_bleed = td_p / "left_bleed.png"
-                left_mask_p = td_p / "left_mask.png"
+            left_bleed = td_p / "left_bleed.png"
+            left_mask_p = td_p / "left_mask.png"
+            right_bleed = td_p / "right_bleed.png"
+            right_mask_p = td_p / "right_mask.png"
+            if left_p and right_p:
+                _prepare_ortho_bleed(left_p, left_bleed, flip_h=False, remove_holes=eff_holes, erode_px=eff_erode, fill_mode=eff_fill, out_mask_path=left_mask_p)
+                _prepare_ortho_bleed(right_p, right_bleed, flip_h=False, remove_holes=eff_holes, erode_px=eff_erode, fill_mode=eff_fill, out_mask_path=right_mask_p)
+                blend_view_paths["left"] = left_bleed
+                blend_view_masks["left"] = left_mask_p
+                blend_view_paths["right"] = right_bleed
+                blend_view_masks["right"] = right_mask_p
+            elif left_p:
                 _prepare_ortho_bleed(left_p, left_bleed, flip_h=False, remove_holes=eff_holes, erode_px=eff_erode, fill_mode=eff_fill, out_mask_path=left_mask_p)
                 blend_view_paths["left"] = left_bleed
                 blend_view_masks["left"] = left_mask_p
-            if right_p:
-                right_bleed = td_p / "right_bleed.png"
-                right_mask_p = td_p / "right_mask.png"
+                if mirror_side:
+                    _prepare_ortho_bleed(left_p, right_bleed, flip_h=True, remove_holes=eff_holes, erode_px=eff_erode, fill_mode=eff_fill, out_mask_path=right_mask_p)
+                    blend_view_paths["right"] = right_bleed
+                    blend_view_masks["right"] = right_mask_p
+                    if on_line:
+                        on_line("[BAKE] Auto-mirrored LEFT view to RIGHT for Seamless Blend.\n")
+            elif right_p:
                 _prepare_ortho_bleed(right_p, right_bleed, flip_h=False, remove_holes=eff_holes, erode_px=eff_erode, fill_mode=eff_fill, out_mask_path=right_mask_p)
                 blend_view_paths["right"] = right_bleed
                 blend_view_masks["right"] = right_mask_p
+                if mirror_side:
+                    _prepare_ortho_bleed(right_p, left_bleed, flip_h=True, remove_holes=eff_holes, erode_px=eff_erode, fill_mode=eff_fill, out_mask_path=left_mask_p)
+                    blend_view_paths["left"] = left_bleed
+                    blend_view_masks["left"] = left_mask_p
+                    if on_line:
+                        on_line("[BAKE] Auto-mirrored RIGHT view to LEFT for Seamless Blend.\n")
             if top_p:
                 top_bleed = td_p / "top_bleed.png"
                 top_mask_p = td_p / "top_mask.png"
@@ -1721,6 +1915,7 @@ def project_bake(
                     "snap_grid": float(snap_grid),
                     "tex_size": int(tex_size),
                     "uv_mode": "blend",
+                    "has_side": bool(left_p or right_p),
                     "pivot": str(pivot),
                     "front_axis": str(front_axis),
                     "ps1": ps1_compat,
@@ -1953,6 +2148,306 @@ def project_bake(
     info = res_json or {"out": str(out_glb)}
     info["bytes"] = out_glb.stat().st_size
     return info
+
+
+def _load_glb_mesh_data(glb_path: Path | str) -> Dict[str, Any]:
+    """Load triangle positions (converted glTF Y-up -> Blender Z-up), normals & UVs from a GLB."""
+    import struct
+    import numpy as np
+
+    raw = Path(glb_path).read_bytes()
+    if len(raw) < 20:
+        raise ValueError("Invalid GLB file (too short).")
+    magic, ver, _total = struct.unpack_from("<III", raw, 0)
+    if magic != 0x46546C67 or ver != 2:
+        raise ValueError("Not a valid glTF 2.0 binary (.glb).")
+    j_len, j_type = struct.unpack_from("<II", raw, 12)
+    if j_type != 0x4E4F534A:
+        raise ValueError("Missing GLB JSON chunk.")
+    gltf = json.loads(raw[20 : 20 + j_len].decode("utf-8"))
+    b_off = 20 + j_len
+    b_len, b_type = struct.unpack_from("<II", raw, b_off)
+    if b_type != 0x004E4942:
+        raise ValueError("Missing GLB BIN chunk.")
+    bin_data = raw[b_off + 8 : b_off + 8 + b_len]
+
+    accessors = gltf.get("accessors") or []
+    bvs = gltf.get("bufferViews") or []
+    ctype_map = {5120: np.int8, 5121: np.uint8, 5122: np.int16, 5123: np.uint16, 5125: np.uint32, 5126: np.float32}
+    ncomp_map = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4}
+
+    def _read_acc(idx: int) -> np.ndarray:
+        acc = accessors[idx]
+        bv = bvs[int(acc["bufferView"])]
+        dt = ctype_map[int(acc["componentType"])]
+        nc = ncomp_map[str(acc["type"])]
+        cnt = int(acc["count"])
+        off = int(bv.get("byteOffset", 0)) + int(acc.get("byteOffset", 0))
+        stride = int(bv.get("byteStride") or 0)
+        item_sz = np.dtype(dt).itemsize * nc
+        if stride and stride != item_sz:
+            out = np.empty((cnt, nc), dtype=dt)
+            for i in range(cnt):
+                out[i] = np.frombuffer(bin_data, dtype=dt, count=nc, offset=off + i * stride)
+            return out
+        arr = np.frombuffer(bin_data, dtype=dt, count=cnt * nc, offset=off)
+        return arr.reshape((cnt, nc)) if nc > 1 else arr
+
+    all_pos: List[np.ndarray] = []
+    all_nrm: List[np.ndarray] = []
+    all_uv: List[np.ndarray] = []
+    for mesh in gltf.get("meshes") or []:
+        for prim in mesh.get("primitives") or []:
+            attrs = prim.get("attributes") or {}
+            if "POSITION" not in attrs:
+                continue
+            pos_g = _read_acc(int(attrs["POSITION"])).astype(np.float32)
+            # glTF Y-up (gx, gy, gz) -> Blender Z-up (gx, -gz, gy)
+            pos_b = np.stack([pos_g[:, 0], -pos_g[:, 2], pos_g[:, 1]], axis=1)
+            if "NORMAL" in attrs:
+                nrm_g = _read_acc(int(attrs["NORMAL"])).astype(np.float32)
+                nrm_b = np.stack([nrm_g[:, 0], -nrm_g[:, 2], nrm_g[:, 1]], axis=1)
+            else:
+                nrm_b = np.zeros_like(pos_b)
+            if "TEXCOORD_0" in attrs:
+                uv_g = _read_acc(int(attrs["TEXCOORD_0"])).astype(np.float32)
+            else:
+                uv_g = np.zeros((len(pos_b), 2), dtype=np.float32)
+            if "indices" in prim:
+                idx = _read_acc(int(prim["indices"])).reshape(-1).astype(np.int32)
+            else:
+                idx = np.arange(len(pos_b), dtype=np.int32)
+            n_tri = len(idx) // 3
+            if n_tri <= 0:
+                continue
+            ti = idx[: n_tri * 3].reshape((n_tri, 3))
+            all_pos.append(pos_b[ti])
+            all_nrm.append(nrm_b[ti])
+            all_uv.append(uv_g[ti])
+
+    if not all_pos:
+        raise ValueError("No triangle geometry found in GLB.")
+    tri_pos = np.concatenate(all_pos, axis=0)
+    tri_nrm = np.concatenate(all_nrm, axis=0)
+    tri_uv = np.concatenate(all_uv, axis=0)
+    if np.linalg.norm(tri_nrm) < 1e-4:
+        e1 = tri_pos[:, 1] - tri_pos[:, 0]
+        e2 = tri_pos[:, 2] - tri_pos[:, 0]
+        fn = np.cross(e1, e2)
+        fl = np.maximum(1e-6, np.linalg.norm(fn, axis=1, keepdims=True))
+        tri_nrm = np.repeat((fn / fl)[:, None, :], 3, axis=1)
+
+    return {
+        "tri_pos": tri_pos,
+        "tri_nrm": tri_nrm,
+        "tri_uv": tri_uv,
+        "bmin": tri_pos.reshape(-1, 3).min(axis=0),
+        "bmax": tri_pos.reshape(-1, 3).max(axis=0),
+    }
+
+
+def render_4view_sheet(
+    glb_path: Path | str,
+    out_png: Path | str,
+    atlas_path: Optional[Path | str] = None,
+    cell_size: int = 512,
+    mode: str = "textured",
+    margin: float = 0.08,
+) -> Path:
+    """Render a pixel-locked 2x2 orthographic sheet (FRONT/BACK/LEFT/RIGHT) straight from a GLB.
+
+    Matches `_build_seamless_blend_atlas()` axes identically so repainted sheets from Nano Banana
+    or Photoshop slice back in with 0% silhouette mismatch. Fast pure Python/OpenCV (~0.15s).
+    """
+    import cv2
+    import numpy as np
+    from PIL import Image
+
+    data = _load_glb_mesh_data(glb_path)
+    tri_pos = data["tri_pos"]
+    tri_nrm = data["tri_nrm"]
+    tri_uv = data["tri_uv"]
+    bmin = data["bmin"]
+    bmax = data["bmax"]
+    span = np.maximum(1e-5, bmax - bmin)
+
+    # Preserve true aspect ratio inside each square cell with margin
+    nx = (tri_pos[..., 0] - bmin[0]) / span[0]
+    ny = (tri_pos[..., 1] - bmin[1]) / span[1]
+    nz = (tri_pos[..., 2] - bmin[2]) / span[2]
+
+    atlas_arr: Optional[np.ndarray] = None
+    if mode == "textured" and atlas_path and Path(atlas_path).is_file():
+        atlas_arr = np.asarray(Image.open(atlas_path).convert("RGB"), dtype=np.uint8)
+
+    C = max(128, int(cell_size))
+    inner = max(32, int(round(C * (1.0 - 2.0 * margin))))
+    pad = (C - inner) // 2
+    max_xy = float(max(span[0], span[1], span[2]))
+    T = int(tri_pos.shape[0])
+
+    # Unflipped user-facing orthographic views matching baker.py:
+    # FRONT (-Y): nose/chest forward, LEFT (+X) on right of image -> u=nx
+    # BACK (+Y):  unflipped rear view -> u=1-nx (matches user dropzone!)
+    # LEFT (+X):  nose on LEFT edge -> u=ny
+    # RIGHT (-X): nose on RIGHT edge -> u=1-ny
+    view_defs = [
+        ("FRONT", 0, 0, np.array([0.0, -1.0, 0.0], np.float32), nx, 1.0 - nz, ny, float(span[0]), float(span[2])),
+        ("BACK",  0, C, np.array([0.0,  1.0, 0.0], np.float32), 1.0 - nx, 1.0 - nz, 1.0 - ny, float(span[0]), float(span[2])),
+        ("LEFT",  C, 0, np.array([1.0,  0.0, 0.0], np.float32), ny, 1.0 - nz, 1.0 - nx, float(span[1]), float(span[2])),
+        ("RIGHT", C, C, np.array([-1.0, 0.0, 0.0], np.float32), 1.0 - ny, 1.0 - nz, nx, float(span[1]), float(span[2])),
+    ]
+
+    sheet = np.full((C * 2, C * 2, 3), 255, dtype=np.uint8)
+    light_dir = np.array([0.28, -0.62, 0.73], np.float32)
+    light_dir /= np.linalg.norm(light_dir)
+
+    for label, row0, col0, cdir, tu, tv, td, sx, sz in view_defs:
+        # Uniform orthographic scale using longest axis so proportions match across all 4 cells
+        w_px = max(8, int(round(inner * (sx / max_xy))))
+        h_px = max(8, int(round(inner * (sz / max_xy))))
+        ox = (C - w_px) * 0.5
+        oy = (C - h_px) * 0.5
+
+        pts = np.empty((T, 3, 2), dtype=np.int32)
+        pts[..., 0] = np.clip(np.rint(ox + tu * (w_px - 1)), 0, C - 1).astype(np.int32)
+        pts[..., 1] = np.clip(np.rint(oy + tv * (h_px - 1)), 0, C - 1).astype(np.int32)
+
+        order = np.argsort(-td.mean(axis=1))
+        tri_id = np.full((C, C), -1, dtype=np.int32)
+        for ti in order:
+            cv2.fillConvexPoly(tri_id, pts[ti], int(ti))
+
+        cell = np.full((C, C, 3), 255, dtype=np.uint8)
+        ys, xs = np.nonzero(tri_id >= 0)
+        if len(xs):
+            tids = tri_id[ys, xs]
+            p0 = pts[tids, 0].astype(np.float32)
+            p1 = pts[tids, 1].astype(np.float32)
+            p2 = pts[tids, 2].astype(np.float32)
+            px = np.stack([xs.astype(np.float32), ys.astype(np.float32)], axis=1)
+            v0 = p1 - p0
+            v1 = p2 - p0
+            v2 = px - p0
+            den = v0[:, 0] * v1[:, 1] - v1[:, 0] * v0[:, 1]
+            safe = np.where(np.abs(den) > 1e-6, den, 1.0)
+            w1 = np.clip((v2[:, 0] * v1[:, 1] - v1[:, 0] * v2[:, 1]) / safe, 0.0, 1.0)
+            w2 = np.clip((v0[:, 0] * v2[:, 1] - v2[:, 0] * v0[:, 1]) / safe, 0.0, 1.0)
+            w0 = np.clip(1.0 - w1 - w2, 0.0, 1.0)
+            ws = np.maximum(1e-6, w0 + w1 + w2)
+            w0 /= ws; w1 /= ws; w2 /= ws
+
+            nrm = (w0[:, None] * tri_nrm[tids, 0] + w1[:, None] * tri_nrm[tids, 1] + w2[:, None] * tri_nrm[tids, 2])
+            nl = np.maximum(1e-6, np.linalg.norm(nrm, axis=1, keepdims=True))
+            nrm /= nl
+            facing = np.clip(np.abs(nrm @ cdir), 0.15, 1.0)
+            shade = np.clip(0.55 + 0.45 * facing, 0.50, 1.0)
+
+            if atlas_arr is not None:
+                ah, aw = atlas_arr.shape[:2]
+                uv = w0[:, None] * tri_uv[tids, 0] + w1[:, None] * tri_uv[tids, 1] + w2[:, None] * tri_uv[tids, 2]
+                ux = np.clip(uv[:, 0] * (aw - 1), 0.0, float(aw - 1)).astype(np.int32)
+                uy = np.clip(uv[:, 1] * (ah - 1), 0.0, float(ah - 1)).astype(np.int32)
+                base_col = atlas_arr[uy, ux].astype(np.float32)
+                lit = np.clip(base_col * (0.82 + 0.18 * shade[:, None]), 0.0, 255.0).astype(np.uint8)
+            else:
+                # Clean clay silhouette shading (ideal for repainting from scratch in Nano Banana)
+                clay_shade = np.clip(0.32 + 0.62 * np.clip(nrm @ cdir, 0.0, 1.0) + 0.12 * np.clip(nrm @ light_dir, 0.0, 1.0), 0.25, 0.96)
+                lit = np.stack([
+                    np.clip(clay_shade * 228.0, 0, 255),
+                    np.clip(clay_shade * 224.0, 0, 255),
+                    np.clip(clay_shade * 220.0, 0, 255),
+                ], axis=1).astype(np.uint8)
+            cell[ys, xs] = lit
+
+        # Tiny subtle corner label outside sprite area
+        cv2.putText(cell, label, (12, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (180, 180, 190), 2, cv2.LINE_AA)
+        sheet[row0 : row0 + C, col0 : col0 + C] = cell
+
+    # Thin quadrant divider lines
+    cv2.line(sheet, (C, 0), (C, C * 2 - 1), (225, 228, 236), 1)
+    cv2.line(sheet, (0, C), (C * 2 - 1, C), (225, 228, 236), 1)
+
+    out_p = Path(out_png)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(sheet, mode="RGB").save(out_p, format="PNG")
+    return out_p
+
+
+def slice_4view_sheet(sheet_path: Path | str, out_dir: Path | str) -> Dict[str, Path]:
+    """Slice a 2x2 (FRONT/BACK/LEFT/RIGHT) sheet back into 4 individual PNGs."""
+    import numpy as np
+    from PIL import Image
+
+    img = Image.open(sheet_path).convert("RGB")
+    w, h = img.size
+    hw, hh = w // 2, h // 2
+    if hw < 32 or hh < 32:
+        raise ValueError(f"4-view sheet too small ({w}x{h}).")
+    out_p = Path(out_dir)
+    out_p.mkdir(parents=True, exist_ok=True)
+    quads = {
+        "front": (0, 0, hw, hh),
+        "back":  (hw, 0, hw * 2, hh),
+        "left":  (0, hh, hw, hh * 2),
+        "right": (hw, hh, hw * 2, hh * 2),
+    }
+    saved: Dict[str, Path] = {}
+    for slot, box in quads.items():
+        crop = img.crop(box)
+        # Wipe faint 2x2 divider lines (outer 4px border) + tiny corner label tag on white sheets
+        arr = np.asarray(crop, dtype=np.uint8).copy()
+        if float(arr[4:10, -24:-4].mean()) > 235.0:
+            arr[0:4, :] = (255, 255, 255)
+            arr[-4:, :] = (255, 255, 255)
+            arr[:, 0:4] = (255, 255, 255)
+            arr[:, -4:] = (255, 255, 255)
+            arr[0:36, 0:96] = (255, 255, 255)
+        dst = out_p / f"{slot}.png"
+        Image.fromarray(arr, mode="RGB").save(dst, format="PNG")
+        saved[slot] = dst
+    return saved
+
+
+def build_uv_template_png(
+    glb_path: Path | str,
+    out_png: Path | str,
+    atlas_path: Optional[Path | str] = None,
+    tex_size: int = 1024,
+    overlay_atlas: bool = True,
+) -> Path:
+    """Export a Smart UV wireframe PNG (optionally overlaid on the baked atlas) for Nano Banana / Photoshop."""
+    import cv2
+    import numpy as np
+    from PIL import Image
+
+    data = _load_glb_mesh_data(glb_path)
+    tri_uv = data["tri_uv"]
+    S = max(256, int(tex_size))
+
+    if overlay_atlas and atlas_path and Path(atlas_path).is_file():
+        base = np.asarray(Image.open(atlas_path).convert("RGB").resize((S, S), Image.Resampling.LANCZOS), dtype=np.uint8).copy()
+        wire = np.zeros((S, S, 3), dtype=np.uint8)
+        pts = np.empty((tri_uv.shape[0], 3, 2), dtype=np.int32)
+        pts[..., 0] = np.clip(np.rint(tri_uv[..., 0] * (S - 1)), 0, S - 1).astype(np.int32)
+        pts[..., 1] = np.clip(np.rint(tri_uv[..., 1] * (S - 1)), 0, S - 1).astype(np.int32)
+        cv2.polylines(wire, pts, isClosed=True, color=(120, 235, 255), thickness=1, lineType=cv2.LINE_AA)
+        mask = wire.max(axis=2) > 0
+        out = base.astype(np.float32)
+        out[mask] = out[mask] * 0.58 + wire[mask].astype(np.float32) * 0.42
+        out_img = Image.fromarray(np.clip(out, 0, 255).astype(np.uint8), mode="RGB")
+    else:
+        rgba = np.zeros((S, S, 4), dtype=np.uint8)
+        pts = np.empty((tri_uv.shape[0], 3, 2), dtype=np.int32)
+        pts[..., 0] = np.clip(np.rint(tri_uv[..., 0] * (S - 1)), 0, S - 1).astype(np.int32)
+        pts[..., 1] = np.clip(np.rint(tri_uv[..., 1] * (S - 1)), 0, S - 1).astype(np.int32)
+        cv2.polylines(rgba, pts, isClosed=True, color=(235, 245, 255, 210), thickness=1, lineType=cv2.LINE_AA)
+        out_img = Image.fromarray(rgba, mode="RGBA")
+
+    out_p = Path(out_png)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    out_img.save(out_p, format="PNG")
+    return out_p
 
 
 def main() -> None:

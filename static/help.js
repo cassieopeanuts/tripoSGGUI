@@ -101,6 +101,10 @@ export const HELP_TIPS = {
     title: 'Bake Animations',
     text: 'Bakes selected procedural glTF clips (or retargeted external .glb/.fbx animations) into animated.glb.',
   },
+  'btn-anim-lib': {
+    title: 'CC0 Animation Library (1-Click Drop)',
+    text: 'Drop downloaded Quaternius, KayKit, or Mesh2Motion .zip packs (or single .glb/.gltf/.fbx files) once into anim_library/. Click any clip to instantly attach it for retargeting onto your character!',
+  },
   'btn-storage-dir': {
     title: 'Saved Assets Folder',
     text: 'Choose where generated models, rigs, animations, and custom bone presets are stored. Persists across restarts (unless overridden by TRIPOSG_OUTPUT_DIR).',
@@ -128,6 +132,26 @@ export const HELP_TIPS = {
   'btn-rig-preset-save': {
     title: 'Save Custom Bone Preset',
     text: 'Saves the current Skeleton Preset, all 5 Joint Offset sliders, and every dragged Rig Guide dot position (normalized 0–1) into the Skeleton Preset dropdown for reuse on future characters.',
+  },
+  'btn-settings': {
+    title: 'Settings, Defaults & Cache',
+    text: 'Configure Weights & Saved Assets folders, Compute Device, Blender path, default style/tris/AI Views quality, and safely clean redundant fp32 SDXL, unused bria-rmbg, or .tmp caches.',
+  },
+  'ai-repair-prompt': {
+    title: 'AI Repair Prompt',
+    text: 'Short subject description passed to MV-Adapter when generating side/back views (avoids leaking model filenames like "cat 8k" into diffusion).',
+  },
+  'btn-ref-sheet': {
+    title: '4-View Sheet (Nano Banana / Photoshop)',
+    text: 'Exports a pixel-locked 2×2 orthographic sheet (FRONT/BACK/LEFT/RIGHT) straight from your 3D mesh. Repaint it in Nano Banana or Photoshop, drop it back in, and auto Re-Bake with zero silhouette mismatch!',
+  },
+  'btn-paint3d': {
+    title: 'Direct 3D Seam Paint (Substance-style)',
+    text: 'Orbit straight under arms or between legs and paint/soften/Alt-pick colors directly onto the 3D mesh in real time (zero UV jigsaw hunting!). Left-drag paints, Right-drag orbits, Middle-drag pans, Save 3D updates all GLBs in ~0.05s.',
+  },
+  'atlas-uv-wire-link': {
+    title: 'Download UV Wireframe',
+    text: 'Exports your Smart UV wireframe overlaid on the current baked atlas.png so you can upscale, polish, or soften seams in Nano Banana or Photoshop.',
   },
 };
 

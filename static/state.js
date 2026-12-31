@@ -55,6 +55,7 @@ export const state = {
   animPlaying: true,
   animSpeed: 1.0,
   extAnimDataUrl: null,
+  extAnimLibRel: null,
   extAnimName: '',
   batchItems: [],
   batchTimer: null,
@@ -72,6 +73,8 @@ export const state = {
   rigUndo: [],
   rigRedo: [],
   customRigPresets: [],
+  builtinRigPresets: [],
+  prefs: { visual_style: 'pbr_clean', target_faces: 8000, uv_mode: 'blend', mv_quality: 'balanced', mirror_side: true },
   unirigReady: false,
   mvReady: false,
 };
@@ -87,12 +90,16 @@ export function escapeHtml(str) {
 
 export function resolveRigPreset(val) {
   const s = String(val || 'biped');
+  if (s.startsWith('builtin_')) {
+    const bp = (state.builtinRigPresets || []).find((p) => p.id === s) || null;
+    return { basePreset: bp?.base_preset || 'biped', custom: bp, isBuiltin: true };
+  }
   if (s.startsWith('custom:')) {
     const id = s.slice(7);
     const custom = (state.customRigPresets || []).find((p) => p.id === id) || null;
-    return { basePreset: custom?.base_preset || 'biped', custom };
+    return { basePreset: custom?.base_preset || 'biped', custom, isBuiltin: false };
   }
-  return { basePreset: s, custom: null };
+  return { basePreset: s, custom: null, isBuiltin: false };
 }
 
 let toastTimer = null;

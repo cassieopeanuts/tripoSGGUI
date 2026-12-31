@@ -1,12 +1,41 @@
-# TripoSG Studio (`tripoSGGUI`) — v1.4.2
+# TripoSG Studio (`tripoSGGUI`) — v1.5.0
 
 A **100% offline, MIT-licensed, cross-GPU / cross-OS** local web GUI for turning **concept images (Front + optional Back / Left / Right / Top + dual Normal maps)** into watertight, textured, rigged, animated, and stage-assembled **game-ready `.glb` assets** using **[TripoSG](https://github.com/VAST-AI-Research/TripoSG)** + **Blender 4.2+/5.x** + **Three.js**.
 
 No subscriptions, no cloud credits, no CDN requests, no non-commercial weights.
 
-![TripoSG Studio v1.4.2](docs/screenshot_studio.png)
+![TripoSG Studio v1.5.0](docs/screenshot_studio.png)
 
 ---
+
+## What's New in v1.5.0
+
+- **3-Column Studio Layout & Single-Window Launcher (`static/index.html`, `static/style.css`, `launcher.py`)**:
+  - Dedicated **`Create`** (left), **`3D Viewport` + `Saved Models`** (center), and **`Repair • Rig • Animate`** (right) inspector columns so repair, rigging, and animation tools stay clean and reachable (automatically hides right inspector in `Stage` mode).
+  - `launcher.py` now defaults to a single dedicated app window (`--app` at `1440×900`) — closing the window cleanly stops the server (`--control-bar` preserves the optional tkinter control bar).
+  - Fixed drag-and-drop isolation inside modals (global drop overlay suppressed whenever a modal is open) and slowed viewport `Spin` from `0.45` → `0.18` rad/s.
+- **Direct 3D Raycast Seam Painting (`Paint 3D`, `static/paint3d.js`) & 2D Seam Paint (`static/tex_paint.js`)**:
+  - Orbit under arms or between legs and paint/soften/Alt-pick directly onto the live 3D `CanvasTexture` (**`Brush`**, **`Soften`**, **`Pick (Alt)`**, `Undo`/`Redo`, `Save 3D` in **~0.05s** via pure-Python `replace_glb_albedo_png()`).
+  - Also accessible as a 2D canvas editor inside **`Atlas PNG` → `Paint / Fix Seams`** with **`Import PNG`** and **`UV Wireframe`** export.
+- **4-View Sheet Round-Trip & Seamless Blend / Watertight Fixes (`baker.py`)**:
+  - Export a pixel-locked 2×2 orthographic **`4-View Sheet (Nano Banana)`** (`Textured` or `Clay`), repaint it externally in Nano Banana or Photoshop, drop it back in to auto-slice `FRONT / BACK / LEFT / RIGHT`, and auto `Re-Bake`.
+  - Added coarse-to-fine IoU silhouette alignment (`_fit_silhouette_shift()`), eroded occlusion mask (`zbuf_occ`) + `ztri` self-hit exemption, strict side-view visibility weighting (eliminates ghost paws/limbs on ribcage), adaptive Smart UV (`48°` / `margin=0.003` for `<=12k` 4-view models, `66°` for dense/`Front+Back` sculpts) with `10 px` bounded Voronoi gutter bleed, `_check_side_alignment()`, and `mirror_side=True`.
+  - Watertight `mesh_repair="auto"` now uses **`direct`** collapse on already-watertight raw meshes (`raw_nm <= 16 and raw_fill >= 0.05`), preserving crisp fingers, claws, and fine silhouette detail.
+- **MV-Adapter Low-Memory & Intel Arc XPU Fixes (`mv_views.py`, `server.py`)**:
+  - Added streaming non-mmap `_load_custom_adapter_low_mem()` (loads `F32` tensors in `≤56 MB` chunks straight to `fp16` — fixes Windows `OSError: 1455` paging file errors).
+  - Frees SDXL text encoders (~1.7 GB) before `init_custom_adapter()`, defaults `xpu < 14 GB` (Arc B580) to `512×512`, syncs per step for accurate elapsed/ETA logs, and fixes `left ↔ right` Blender handedness mapping.
+  - Added `#mv-quality` (**`Fast 16 / Balanced 20 / Quality 28`**) and explicit **`#ai-repair-prompt`**.
+- **Skeleton Blueprint Preview, Auto-3D Rig Guide & Pre-Rig Placement (`static/rig_preview.js`, `static/rig_guide.js`)**:
+  - Live color-coded **2D SVG Blueprint Preview** card directly beneath **`Skeleton Preset`** for all 14 skeleton archetypes (visible even before generating a mesh!).
+  - Selecting any preset automatically shows the interactive **3D Rig Guide** overlay, hides the old overlapping `SkeletonHelper`, pauses playback/spin, and lets you drag joints into place **before** running Auto-Rig (context-aware **`Apply Auto-Rig`** / **`Rig & Animate`** vs **`Apply & Re-Rig`** / **`Rig & Re-Animate`** + **`Done`**).
+  - Added **6 built-in starter proportion presets** (`Chibi / Stylized`, `Chibi Cat / Tailed Mascot`, `Heroic Humanoid`, `Tall / Slim`, `Chunky / Dwarf`, `Wolf / Hound`).
+- **14 New Procedural Animations & 1-Click CC0 Pack Browser (`animator.py`, `server.py`)**:
+  - Added 14 zero-download built-in procedural clips: **`Zombie_Walk`**, **`Heavy_Attack`**, **`Block`**, **`Dodge_Roll`**, **`Crouch`**, **`Crouch_Walk`**, **`Sneak`**, **`Roar`**, **`Cast_Spell`**, **`Wave`**, **`Dance`**, **`Sit`**, **`Swim`**, **`Interact`** (plus `Core` / `All` quick-select buttons).
+  - Added **`CC0 Library`** modal (`#anim-lib-modal`, `GET /api/anim-library`, `POST /api/anim-library/import`) backed by gitignored `anim_library/`: drag-and-drop Quaternius / KayKit / Mesh2Motion `.zip` packs (safe zip-slip extraction, keeps `.bin` sidecars) or single `.glb`/`.gltf`/`.fbx` clips (auto-selected on drop) for 1-click retargeting.
+- **Unified `⚙ Settings, Defaults & Cache` Modal (`studio_config.py`), Engine Exports & Poly Budget**:
+  - Manage `Weights` and `Saved Assets` folders, `Compute Device`, `Blender` path, defaults, disk-backed doctor cache (`.triposg_doctor_cache.json`), and safe cache cleanup (**`fp32 SDXL`**, **`bria-rmbg`**, **`.tmp`**).
+  - **`Export Game Pack (.zip)`** engine profiles: **`Godot 4`** (`BoneMap_Humanoid.tres` + `-convcolonly`), **`Unity`** (`humanoid_map.json`), **`Unreal Engine 5`** (`import_settings.json` + `UCX_`), and **`Generic`** (now includes `metallic_atlas.png`).
+  - Live **`Poly Budget`** badge in topbar (`Mobile` ≤4.5k / `PC` ≤12.5k / `Hero` >12.5k), standalone MIT [examples/comfyui_mv_hook.py](examples/comfyui_mv_hook.py), and **47** unit tests.
 
 ## What's New in v1.4.2
 
@@ -132,15 +161,15 @@ Writes `rigged.glb` alongside `model.glb` without modifying the original, preser
 ![Rig Guide with Live Weight Heatmap](docs/screenshot_rig_heatmap.png)
 
 ### 3. Procedural Animation Baker & Retargeter (`animator.py`)
-Exports multi-clip **`animated.glb`** (Blender slotted Actions + NLA tracks):
-- **Creatures & Props:** `Idle`, `Walk`, `Run`, `Attack`, `Jump`, `Hit`, `Death`, `Fly`, `Tail_Wag`, `Slither`, `Open`, `Float_Spin`
+Exports multi-clip **`animated.glb`** (Blender slotted Actions + NLA tracks — **41 built-in procedural clips**):
+- **Creatures & Combat:** `Idle`, `Walk`, `Run`, `Zombie_Walk`, `Attack`, `Heavy_Attack`, `Block`, `Dodge_Roll`, `Jump`, `Crouch`, `Crouch_Walk`, `Sneak`, `Roar`, `Cast_Spell`, `Wave`, `Dance`, `Sit`, `Swim`, `Interact`, `Hit`, `Death`, `Fly`, `Tail_Wag`, `Slither`, `Open`, `Float_Spin`
 - **FPS Hands:** `Hand_Idle`, `Grip_Handle`, `Grip_Trigger`, `Grip_Pistol`, `Grip_Sword`, `Grip_Torch`, `Grip_TwoHanded`, `Fist`, `Open_Spread`, `Point`, `Pinch`
 - **Head / Bust:** `Talk`, `Nod`, `Look_Around`, `Open_Wide`
-- **External `.glb` / `.gltf` / `.fbx` Quaternion Retargeter** — drop in CC0 clips from **[Mesh2Motion](https://github.com/Mesh2Motion/mesh2motion-assets)**, **[Quaternius](https://quaternius.com/)**, or Mixamo (strips `mixamorig:`/`ValveBiped.`/`def_` prefixes, supports in-place root lock).
+- **1-Click CC0 Library (`anim_library/`) & External Retargeter** — open **`CC0 Library`** to drag-and-drop downloaded `.zip` packs (or single `.glb`/`.gltf`/`.fbx` clips) from **[Quaternius Vol. 1 & 2](https://quaternius.com/)**, **[KayKit Character Animations](https://kaylousberg.itch.io/kaykit-animations)**, or **[Mesh2Motion](https://github.com/Mesh2Motion/mesh2motion-assets)**, then click any clip to retarget onto your rig (strips `mixamorig:`/`ValveBiped.`/`def_` prefixes, supports in-place root lock).
 
 ### 4. Stage / Assembly Mode & Game-Engine Export (`exporter.py`)
 - **Stage Mode:** spawn multiple library models, transform with Three.js **`TransformControls`** (`G`/`R`/`S` + snap), parent to bones/sockets (`GripSocket`, `TipSocket`, `RightHand`, `LeftHand`, `Head`, etc.), apply **`GripSocket` Offset Presets** (`Sword Hilt`, `Torch`, `Pistol`, `Flask / Potion`), arrange **FPS Dual Hands** with 70° viewmodel camera, scrub synchronized clips, **Save / Load `*.stage.json`**, **Undo / Redo (`Ctrl+Z`/`Ctrl+Y`)**, and export a combined **`Stage_Scene` GLB**.
-- **Game Pack (`.zip`):** LOD0 / LOD1 / LOD2 + convex hull collider (`-convcolonly`) + textures + `manifest.json`.
+- **Game Pack (`.zip`):** LOD0 / LOD1 / LOD2 + convex hull collider (`-convcolonly`) + PBR textures (`atlas`, `normal`, `roughness`, `metallic`) + engine profile helpers (**Godot 4** `BoneMap_Humanoid.tres`, **Unity** `humanoid_map.json`, **Unreal Engine 5** `import_settings.json` + `UCX_`, or **Generic**) + `manifest.json`.
 - **Mirror `L ↔ R`:** creates a properly mirrored Left/Right copy (renaming bones & preserving rigs/animations).
 - **Batch Queue:** sequential generation of up to 40 images with shared sidebar settings.
 - **Library Management:** **`Folder`** assets directory selector, inline **`Model Name`** rename (`Enter` / blur) + card **Rename (`✎`)** and **Delete (`×`)** modals, `STAGE` / `ANIM` / `RIG` badges, `+ New Model` button, **`? Guide`** tabbed help modal, and `Atlas PNG` inspector (`Albedo / Normal / Roughness / Metallic`).

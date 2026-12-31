@@ -92,8 +92,18 @@ def stop_server(url: str) -> bool:
         return False
 
 
-def open_app_window(url: str) -> None:
-    """Open URL in Chrome / Edge / Brave --app mode if installed; else default browser."""
+def open_app_window(
+    url: str,
+    width: int = 1440,
+    height: int = 900,
+    owned: bool = False,
+) -> Optional[subprocess.Popen[bytes]]:
+    """Open URL in Chrome / Edge / Brave --app mode if installed; else default browser.
+
+    When owned=True, uses a dedicated lightweight profile dir so the browser stays
+    bound to the returned Popen handle (single-window app lifecycle: closing the
+    Studio window stops the server automatically).
+    """
     candidates: List[str] = []
     if os.name == "nt":
         for env_k in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
@@ -120,14 +130,44 @@ def open_app_window(url: str) -> None:
     for exe in candidates:
         if Path(exe).is_file():
             try:
+                args = [exe, f"--app={url}", f"--window-size={int(width)},{int(height)}"]
                 kwargs: Dict[str, Any] = {}
-                if os.name == "nt":
+                if owned:
+                    profile_dir = HERE / ".tmp" / "app_profile"
+                    profile_dir.mkdir(parents=True, exist_ok=True)
+                    args.extend([
+                        f"--user-data-dir={profile_dir}",
+                        "--no-first-run",
+                        "--no-default-browser-check",
+                    ])
+                elif os.name == "nt":
                     kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0)
-                subprocess.Popen([exe, f"--app={url}"], **kwargs)
-                return
+                return subprocess.Popen(args, **kwargs)
             except Exception:
                 pass
     webbrowser.open(url)
+    return None
+
+
+def _terminate_proc_tree(proc: Optional[subprocess.Popen[bytes]]) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=4,
+            )
+        else:
+            proc.terminate()
+            proc.wait(timeout=3.0)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
 
 
 def open_path(target: Path) -> None:
@@ -211,17 +251,24 @@ def run_control_window(url: str, proc: Optional[subprocess.Popen[bytes]], port: 
         else:
             subprocess.Popen(["xdg-open", str(LOG_PATH)])
 
+    browser_holder: List[Optional[subprocess.Popen[bytes]]] = [None]
+
+    def _open_studio() -> None:
+        bp = open_app_window(url, width=1440, height=900, owned=True)
+        browser_holder[0] = bp
+
     def _stop_and_quit() -> None:
         status_var.set("Stopping server…")
+        _terminate_proc_tree(browser_holder[0])
         stop_server(url)
         if proc is not None and proc.poll() is None:
             try:
                 proc.wait(timeout=3.0)
             except subprocess.TimeoutExpired:
-                proc.terminate()
+                _terminate_proc_tree(proc)
         root.destroy()
 
-    tk.Button(btns, text="Open Studio", command=lambda: open_app_window(url), bg=ACCENT, fg="#141414", font=("Segoe UI", 9, "bold"), relief="flat", padx=10, pady=5).pack(side="left", padx=(0, 6))
+    tk.Button(btns, text="Open Studio", command=_open_studio, bg=ACCENT, fg="#141414", font=("Segoe UI", 9, "bold"), relief="flat", padx=10, pady=5).pack(side="left", padx=(0, 6))
     tk.Button(btns, text="Assets", command=lambda: open_path(_assets_dir()), bg="#1d2638", fg=TEXT, font=("Segoe UI", 9), relief="flat", padx=9, pady=5).pack(side="left", padx=3)
     tk.Button(btns, text="Log", command=_view_log, bg="#1d2638", fg=TEXT, font=("Segoe UI", 9), relief="flat", padx=9, pady=5).pack(side="left", padx=3)
     tk.Button(btns, text="Stop & Quit", command=_stop_and_quit, bg="#3a1e24", fg=ERR, font=("Segoe UI", 9, "bold"), relief="flat", padx=10, pady=5).pack(side="right")
@@ -234,7 +281,7 @@ def run_control_window(url: str, proc: Optional[subprocess.Popen[bytes]], port: 
             if ready:
                 dot_lbl.config(fg=OK)
                 status_var.set("TripoSG Studio is Running")
-                open_app_window(url)
+                _open_studio()
             else:
                 dot_lbl.config(fg=ERR)
                 status_var.set("Failed to start — click Log")
@@ -250,6 +297,7 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--stop", action="store_true", help="Stop running TripoSG Studio server")
     parser.add_argument("--no-ui", action="store_true", help="Run without control bar window")
+    parser.add_argument("--control-bar", action="store_true", help="Show optional tiny control bar window alongside the app")
     args = parser.parse_args()
 
     url = f"http://127.0.0.1:{args.port}"
@@ -265,30 +313,48 @@ def main() -> int:
 
     # If already running, just open the Studio app window and exit cleanly
     if server_alive(url, timeout=0.9):
-        open_app_window(url)
+        open_app_window(url, width=1440, height=900, owned=False)
         return 0
 
     proc = spawn_server(args.port)
-    if args.no_ui:
-        if wait_until_ready(url):
-            open_app_window(url)
+    if args.control_bar:
         try:
-            return proc.wait()
+            import tkinter  # noqa: F401
+            if not (sys.platform.startswith("linux") and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))):
+                return run_control_window(url, proc, args.port)
+        except Exception:
+            pass
+
+    # Default seamless single-window mode: closing the Studio window cleanly shuts down the server.
+    if not wait_until_ready(url, timeout_s=30.0):
+        _terminate_proc_tree(proc)
+        return 1
+
+    browser_proc = open_app_window(url, width=1440, height=900, owned=True)
+    if browser_proc is not None:
+        try:
+            t0 = time.time()
+            browser_proc.wait()
+            # If the browser immediately handed off (<2s), keep waiting on the server instead
+            if (time.time() - t0) < 2.0 and proc.poll() is None:
+                proc.wait()
         except KeyboardInterrupt:
+            _terminate_proc_tree(browser_proc)
+        finally:
             stop_server(url)
-            return 0
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    _terminate_proc_tree(proc)
+        return 0
 
     try:
-        import tkinter  # noqa: F401
-        if sys.platform.startswith("linux") and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
-            wait_until_ready(url)
-            open_app_window(url)
-            return proc.wait()
-        return run_control_window(url, proc, args.port)
-    except Exception:
-        if wait_until_ready(url):
-            open_app_window(url)
         return proc.wait()
+    except KeyboardInterrupt:
+        stop_server(url)
+        _terminate_proc_tree(proc)
+        return 0
 
 
 if __name__ == "__main__":

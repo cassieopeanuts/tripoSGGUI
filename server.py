@@ -33,6 +33,7 @@ import time
 import urllib.parse
 import urllib.request
 import webbrowser
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -44,25 +45,26 @@ if hasattr(sys.stderr, "reconfigure"):
 
 HERE = Path(__file__).resolve().parent
 STATIC_DIR = HERE / "static"
-STUDIO_CONFIG_PATH = HERE / ".triposg_studio_config.json"
+from studio_config import (
+    BUILTIN_RIG_PRESETS,
+    CONFIG_PATH as STUDIO_CONFIG_PATH,
+    DEFAULT_PREFS,
+    apply_config_env_defaults as _apply_studio_config_defaults,
+    clean_cache,
+    load_disk_doctor_cache,
+    load_studio_config as _sc_load_studio_config,
+    save_disk_doctor_cache,
+    save_studio_config as _sc_save_studio_config,
+    scan_caches,
+)
 
 
 def _load_studio_config() -> Dict[str, Any]:
-    if STUDIO_CONFIG_PATH.is_file():
-        try:
-            d = json.loads(STUDIO_CONFIG_PATH.read_text(encoding="utf-8"))
-            if isinstance(d, dict):
-                return d
-        except Exception:
-            pass
-    return {}
+    return _sc_load_studio_config(STUDIO_CONFIG_PATH)
 
 
 def _save_studio_config(cfg: Dict[str, Any]) -> None:
-    try:
-        STUDIO_CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
-    except Exception:
-        pass
+    _sc_save_studio_config(cfg, STUDIO_CONFIG_PATH)
 
 
 def _resolve_initial_storage_dir() -> Path:
@@ -79,19 +81,48 @@ def _resolve_initial_storage_dir() -> Path:
     return (HERE / "output").resolve()
 
 
-def _apply_studio_config_defaults() -> Dict[str, Any]:
-    cfg = _load_studio_config()
-    if cfg.get("weights_dir"):
-        os.environ.setdefault("TRIPOSG_WEIGHTS_DIR", str(cfg["weights_dir"]))
-    if cfg.get("device") and str(cfg["device"]).strip().lower() in ("cuda", "xpu", "mps", "cpu", "auto"):
-        os.environ.setdefault("TRIPOSG_DEVICE", str(cfg["device"]).strip().lower())
-    if cfg.get("blender_bin") and Path(str(cfg["blender_bin"])).is_file():
-        os.environ.setdefault("BLENDER_BIN", str(cfg["blender_bin"]))
-    return cfg
-
-
 _STUDIO_CFG_BOOT = _apply_studio_config_defaults()
 STORAGE_DIR = _resolve_initial_storage_dir()
+ANIM_LIB_DIR = (HERE / "anim_library").resolve()
+ANIM_LIB_EXTS = (".glb", ".gltf", ".fbx")
+CC0_ANIM_PACKS: List[Dict[str, str]] = [
+    {
+        "id": "quaternius_vol1",
+        "name": "Quaternius Universal Anim Library Vol. 1",
+        "size": "~15 MB",
+        "clips": "120+ clips",
+        "license": "CC0",
+        "url": "https://quaternius.com/packs/universalanimationlibrary.html",
+        "desc": "Core locomotion, melee, FPS/TPS, climb, swim & emotes (.glb/.fbx)",
+    },
+    {
+        "id": "quaternius_vol2",
+        "name": "Quaternius Universal Anim Library Vol. 2",
+        "size": "~17 MB",
+        "clips": "130+ clips",
+        "license": "CC0",
+        "url": "https://quaternius.com/packs/universalanimationlibrary2.html",
+        "desc": "Zombie, parkour, magic, bows, shields, crouch & combat (.glb/.fbx)",
+    },
+    {
+        "id": "kaykit_free",
+        "name": "KayKit Character Animations Free 1.1",
+        "size": "~14 MB",
+        "clips": "160+ clips",
+        "license": "CC0",
+        "url": "https://kaylousberg.itch.io/kaykit-animations",
+        "desc": "Stylized rigs, tools, dual-wield, dodge & tavern idles (.glb/.fbx)",
+    },
+    {
+        "id": "mesh2motion",
+        "name": "Mesh2Motion Assets (Creatures & Quadrupeds)",
+        "size": "GitHub",
+        "clips": "170+ clips",
+        "license": "CC0",
+        "url": "https://github.com/Mesh2Motion/mesh2motion-assets",
+        "desc": "Humans, foxes, dragons, birds, spiders & monsters (.glb)",
+    },
+]
 WORKER_PY = HERE / "worker.py"
 REQ_DEVICE = os.environ.get("TRIPOSG_DEVICE", "auto").strip().lower() or "auto"
 REQ_DTYPE = os.environ.get("TRIPOSG_DTYPE", "auto").strip().lower() or "auto"
@@ -114,23 +145,17 @@ def _resolve_worker_python() -> Path:
 
 VENV_PY = _resolve_worker_python()
 
-if str(HERE) not in sys.path:
-    sys.path.insert(0, str(HERE))
-from rigging import VALID_PRESETS as RIG_PRESETS, VALID_RIG_MODES as RIG_MODES, rig_mesh
-from animator import DEFAULT_CLIPS as ANIM_DEFAULT_CLIPS, VALID_CLIPS as ANIM_VALID_CLIPS, animate_mesh
-from baker import optimize_glb, project_bake
-
 SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,96}$")
 ALLOWED_KEYS = {"baked", "raw", "rigged", "animated", "front", "back", "left", "right", "top", "normal", "normal_back", "atlas", "normal_atlas", "roughness_atlas", "metallic_atlas", "gamepack"}
 VALID_STYLES = ("pbr_clean", "hd_sculpt", "stylized", "lowpoly_flat", "ps1_retro", "pixel_3d")
 
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
-from rigging import VALID_PRESETS as RIG_PRESETS, VALID_RIG_MODES as RIG_MODES, rig_mesh
+from rigging import VALID_PRESETS as RIG_PRESETS, VALID_RIG_MODES as RIG_MODES, locate_blender, rig_mesh
 from animator import DEFAULT_CLIPS as ANIM_DEFAULT_CLIPS, VALID_CLIPS as ANIM_VALID_CLIPS, animate_mesh
-from baker import _extract_fg_mask, optimize_glb, project_bake
-from mv_views import generate_side_views, get_mv_status
-from exporter import export_game_pack, export_stage_scene, mirror_model_folder
+from baker import _extract_fg_mask, build_uv_template_png, optimize_glb, project_bake, render_4view_sheet, slice_4view_sheet
+from mv_views import QUALITY_STEPS as MV_QUALITY_STEPS, generate_side_views, get_mv_status
+from exporter import export_game_pack, export_stage_scene, mirror_model_folder, replace_glb_albedo_png
 
 BATCH_LOCK = threading.Lock()
 BATCH_STATE: Dict[str, Any] = {"running": False, "items": []}
@@ -593,9 +618,18 @@ def _list_models() -> List[Dict[str, Any]]:
 
 def _get_doctor(force: bool = False) -> Dict[str, Any]:
     global DOCTOR_CACHE
+    weights_dir = Path(os.environ.get("TRIPOSG_WEIGHTS_DIR") or (HERE / "weights")).resolve()
     with DOCTOR_LOCK:
         if DOCTOR_CACHE is not None and not force:
             return DOCTOR_CACHE
+        if not force:
+            cached = load_disk_doctor_cache(VENV_PY, REQ_DEVICE, weights_dir)
+            if cached is not None:
+                cached["unirig_ready"] = bool(os.environ.get("TRIPOSG_UNIRIG_CMD", "").strip())
+                cached["mv_ready"] = bool(get_mv_status().get("ready", False))
+                cached["from_disk_cache"] = True
+                DOCTOR_CACHE = cached
+                return cached
         try:
             proc = subprocess.run(
                 [str(VENV_PY), str(WORKER_PY), "--mode", "doctor", "--device", REQ_DEVICE],
@@ -613,6 +647,8 @@ def _get_doctor(force: bool = False) -> Dict[str, Any]:
             data = {"ready": False, "error": str(e)}
         data["unirig_ready"] = bool(os.environ.get("TRIPOSG_UNIRIG_CMD", "").strip())
         data["mv_ready"] = bool(get_mv_status().get("ready", False))
+        data["from_disk_cache"] = False
+        save_disk_doctor_cache(VENV_PY, REQ_DEVICE, weights_dir, data)
         DOCTOR_CACHE = data
         return data
 
@@ -704,6 +740,7 @@ def _is_job_running() -> bool:
 
 def _run_generate_job(model_id: str, folder: Path, cfg: Dict[str, Any]) -> None:
     ext_tmp: Optional[Path] = None
+    ext_is_temp: bool = True
     try:
         front_png = folder / "front.png"
         back_png = folder / "back.png"
@@ -731,6 +768,7 @@ def _run_generate_job(model_id: str, folder: Path, cfg: Dict[str, Any]) -> None:
         anim_cfg = cfg.get("animate") or {}
         if anim_cfg.get("external_anim_path"):
             ext_tmp = Path(anim_cfg["external_anim_path"])
+            ext_is_temp = bool(anim_cfg.get("external_anim_is_temp", True))
 
         _set_job(stage="Preparing input image...", progress=4)
         gen_input = front_png
@@ -852,6 +890,7 @@ def _run_generate_job(model_id: str, folder: Path, cfg: Dict[str, Any]) -> None:
                 erode_px=int(cfg.get("erode_px", 1)),
                 hole_fill=str(cfg.get("hole_fill", "voronoi")),
                 mesh_repair=str(cfg.get("mesh_repair", "auto")),
+                mirror_side=bool(cfg.get("mirror_side", True)),
                 on_line=_append_log,
                 on_proc=_set_active_proc,
             )
@@ -955,11 +994,12 @@ def _run_generate_job(model_id: str, folder: Path, cfg: Dict[str, Any]) -> None:
         _append_log(f"[ERROR] {e}")
         _set_job(status="error", stage="Failed", finished_at=time.time(), final_view=None, error=str(e))
     finally:
-        if ext_tmp and ext_tmp.is_file():
+        if ext_is_temp and ext_tmp and ext_tmp.is_file():
             try:
                 ext_tmp.unlink()
             except Exception:
                 pass
+
 
 
 def _run_mv_views_job(
@@ -972,6 +1012,7 @@ def _run_mv_views_job(
     overwrite: bool,
     auto_rebake: bool,
     rebake_cfg: Optional[Dict[str, Any]] = None,
+    quality: str = "balanced",
 ) -> None:
     try:
         if WARM_WORKER.loaded:
@@ -981,6 +1022,7 @@ def _run_mv_views_job(
             raise _JobCanceledError("Canceled.")
 
         out_mv = tmp_dir / "mv_out"
+        q_key = quality if quality in MV_QUALITY_STEPS else "balanced"
         cmd = [
             str(VENV_PY), "-u", str(HERE / "mv_views.py"),
             "--mode", "generate",
@@ -988,6 +1030,7 @@ def _run_mv_views_job(
             "--out-dir", str(out_mv),
             "--prompt", prompt,
             "--seed", str(seed),
+            "--quality", q_key,
         ]
         _set_job(stage="AI Views: Starting MV-Adapter...", progress=8)
         _append_log(f"[MV] $ {' '.join(cmd)}")
@@ -1033,12 +1076,16 @@ def _run_mv_views_job(
                         _append_log(ln)
                     if "Loading SDXL VAE" in ln:
                         _set_job(stage="AI Views: Loading SDXL (first run downloads ~7.5 GB)...", progress=14)
+                    elif "Encoding prompt" in ln:
+                        _set_job(stage="AI Views: Encoding prompt & freeing text encoders...", progress=20)
                     elif "Loading MV-Adapter weights" in ln:
-                        _set_job(stage="AI Views: Loading MV-Adapter weights...", progress=28)
+                        _set_job(stage="AI Views: Loading MV-Adapter weights (streaming)...", progress=28)
                     elif "Enabling CPU offload" in ln or "Moving pipeline to" in ln:
                         _set_job(stage="AI Views: Moving pipeline to GPU...", progress=38)
                     elif "Generating " in ln and "views (" in ln:
-                        _set_job(stage="AI Views: Generating side & back views...", progress=42)
+                        _set_job(stage="AI Views: Starting diffusion (syncing per step)...", progress=42)
+                    elif "Diffusion complete" in ln:
+                        _set_job(stage="AI Views: Diffusion done — freeing UNet & moving VAE...", progress=76 if auto_rebake else 90)
                     elif "Decoding " in ln and "views on" in ln:
                         _set_job(stage="AI Views: Decoding generated images...", progress=80 if auto_rebake else 94)
                     elif "Decoded " in ln and ln.endswith(".png"):
@@ -1049,7 +1096,9 @@ def _run_mv_views_job(
                             cur, tot = int(m.group(1)), max(1, int(m.group(2)))
                             span = 30.0 if auto_rebake else 48.0
                             pct = min(92, 42 + int(span * cur / tot))
-                            _set_job(stage=f"AI Views: Diffusion step {cur}/{tot}...", progress=pct)
+                            detail = ln.split("(", 1)[1].rstrip(")") if "(" in ln and ln.endswith(")") else ""
+                            suffix = f" ({detail})" if detail else ""
+                            _set_job(stage=f"AI Views: Step {cur}/{tot}{suffix}", progress=pct)
             rc = proc.wait()
         finally:
             _set_active_proc(None)
@@ -1195,6 +1244,7 @@ def _run_rebake_job(model_id: str, folder: Path, cfg: Dict[str, Any], start_prog
             erode_px=int(cfg.get("erode_px", 1)),
             hole_fill=str(cfg.get("hole_fill", "voronoi")),
             mesh_repair=str(cfg.get("mesh_repair", "auto")),
+            mirror_side=bool(cfg.get("mirror_side", True)),
             on_line=_append_log,
             on_proc=_set_active_proc,
         )
@@ -1310,8 +1360,119 @@ def _run_rig_job(model_id: str, folder: Path, cfg: Dict[str, Any]) -> None:
         _set_job(status="error", stage="Failed", finished_at=time.time(), error=str(e))
 
 
+def _resolve_anim_library_file(rel: str) -> Optional[Path]:
+    raw = str(rel or "").strip().replace("\\", "/")
+    if not raw or raw.startswith("/") or ":" in raw:
+        return None
+    parts = [p for p in raw.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        return None
+    root = ANIM_LIB_DIR.resolve()
+    try:
+        target = (root / Path(*parts)).resolve()
+        target.relative_to(root)
+    except ValueError:
+        return None
+    if target.suffix.lower() not in ANIM_LIB_EXTS or not target.is_file():
+        return None
+    return target
+
+
+def _scan_anim_library() -> List[Dict[str, Any]]:
+    if not ANIM_LIB_DIR.is_dir():
+        return []
+    root = ANIM_LIB_DIR.resolve()
+    items: List[Dict[str, Any]] = []
+    for p in sorted(root.rglob("*")):
+        if not p.is_file():
+            continue
+        if p.suffix.lower() not in ANIM_LIB_EXTS:
+            continue
+        try:
+            rel_p = p.resolve().relative_to(root)
+        except ValueError:
+            continue
+        if any(part.startswith(".") or part == "__MACOSX" for part in rel_p.parts):
+            continue
+        pack = rel_p.parts[0] if len(rel_p.parts) > 1 else "library"
+        items.append({
+            "rel": rel_p.as_posix(),
+            "name": p.stem.replace("_", " "),
+            "filename": p.name,
+            "pack": pack,
+            "ext": p.suffix.lower().lstrip("."),
+            "bytes": p.stat().st_size,
+        })
+    return items
+
+
+def _import_anim_library_bytes(filename: str, data: bytes) -> Dict[str, Any]:
+    ANIM_LIB_DIR.mkdir(parents=True, exist_ok=True)
+    root = ANIM_LIB_DIR.resolve()
+    fn = Path(str(filename or "anim.glb").replace("\\", "/")).name
+    low = fn.lower()
+    added: List[str] = []
+
+    if low.endswith(".zip"):
+        pack_slug = _slugify(Path(fn).stem) or "pack"
+        pack_dir = (root / pack_slug).resolve()
+        pack_dir.relative_to(root)
+        pack_dir.mkdir(parents=True, exist_ok=True)
+        total_bytes = 0
+        count = 0
+        max_bytes = 250 * 1024 * 1024
+        max_files = 400
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                norm = info.filename.replace("\\", "/")
+                if norm.startswith("/") or ":" in norm:
+                    continue
+                parts = [p for p in norm.split("/") if p]
+                if not parts or any(p in (".", "..") for p in parts):
+                    continue
+                if any(p.startswith(".") or p == "__MACOSX" for p in parts):
+                    continue
+                sfx = Path(parts[-1]).suffix.lower()
+                if sfx not in (".glb", ".gltf", ".fbx", ".bin"):
+                    continue
+                if count >= max_files:
+                    break
+                total_bytes += max(0, info.file_size)
+                if total_bytes > max_bytes:
+                    raise ValueError("ZIP archive exceeds 250 MB safety limit for extracted animation files.")
+                dest = (pack_dir / Path(*parts)).resolve()
+                try:
+                    dest.relative_to(pack_dir)
+                except ValueError:
+                    continue
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info, "r") as src, dest.open("wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                count += 1
+                if sfx in ANIM_LIB_EXTS:
+                    added.append(dest.relative_to(root).as_posix())
+        if not added:
+            raise ValueError("No .glb, .gltf, or .fbx animation files found inside that .zip.")
+    elif Path(low).suffix in ANIM_LIB_EXTS:
+        ext = Path(low).suffix
+        custom_dir = (root / "custom").resolve()
+        custom_dir.mkdir(parents=True, exist_ok=True)
+        stem = _slugify(Path(fn).stem) or "clip"
+        dest = (custom_dir / f"{stem}{ext}").resolve()
+        dest.relative_to(root)
+        dest.write_bytes(data)
+        added.append(dest.relative_to(root).as_posix())
+    else:
+        raise ValueError("Unsupported format. Drop a .zip pack or a .glb / .gltf / .fbx animation file.")
+
+    return {"ok": True, "added": added, "clips": _scan_anim_library(), "library_dir": str(root)}
+
+
 def _run_animate_job(model_id: str, folder: Path, cfg: Dict[str, Any]) -> None:
     ext_tmp: Optional[Path] = Path(cfg["external_anim_path"]) if cfg.get("external_anim_path") else None
+    ext_is_temp = bool(cfg.get("external_anim_is_temp", True))
     try:
         rigged_glb = folder / "rigged.glb"
         if not rigged_glb.is_file():
@@ -1357,11 +1518,12 @@ def _run_animate_job(model_id: str, folder: Path, cfg: Dict[str, Any]) -> None:
         _append_log(f"[ERROR] {e}")
         _set_job(status="error", stage="Failed", finished_at=time.time(), error=str(e))
     finally:
-        if ext_tmp and ext_tmp.is_file():
+        if ext_is_temp and ext_tmp and ext_tmp.is_file():
             try:
                 ext_tmp.unlink()
             except Exception:
                 pass
+
 
 
 def _open_folder_cross_os(folder: Path) -> None:
@@ -1465,7 +1627,32 @@ class StudioHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/rig-presets":
-            self._send_json({"presets": _load_rig_presets()})
+            self._send_json({"presets": _load_rig_presets(), "builtin_presets": BUILTIN_RIG_PRESETS})
+            return
+
+        if path == "/api/anim-library":
+            self._send_json({
+                "clips": _scan_anim_library(),
+                "packs": CC0_ANIM_PACKS,
+                "library_dir": str(ANIM_LIB_DIR),
+            })
+            return
+
+        if path == "/api/settings":
+            cfg = _load_studio_config()
+            weights_dir = Path(os.environ.get("TRIPOSG_WEIGHTS_DIR") or cfg.get("weights_dir") or (HERE / "weights")).resolve()
+            self._send_json({
+                "weights_dir": str(weights_dir),
+                "output_dir": str(STORAGE_DIR),
+                "device": REQ_DEVICE,
+                "blender_bin": os.environ.get("BLENDER_BIN") or cfg.get("blender_bin") or (locate_blender() or ""),
+                "prefs": {**DEFAULT_PREFS, **(cfg.get("prefs") if isinstance(cfg.get("prefs"), dict) else {})},
+                "caches": scan_caches(weights_dir, STORAGE_DIR),
+                "env_overrides": {
+                    "weights_dir": bool(os.environ.get("TRIPOSG_WEIGHTS_DIR", "").strip()) and os.environ.get("TRIPOSG_WEIGHTS_DIR", "").strip() != str(cfg.get("weights_dir") or ""),
+                    "output_dir": bool(os.environ.get("TRIPOSG_OUTPUT_DIR", "").strip()),
+                },
+            })
             return
 
         if path == "/api/batch":
@@ -1499,7 +1686,7 @@ class StudioHandler(BaseHTTPRequestHandler):
             if not resolved:
                 self._send_json({"error": "Model not found"}, 404)
                 return
-            _folder, files, _builtin = resolved
+            folder, files, _builtin = resolved
             fp = files.get(key)
             if not fp or not fp.is_file():
                 self._send_json({"error": f"Asset '{key}' not found"}, 404)
@@ -1519,10 +1706,62 @@ class StudioHandler(BaseHTTPRequestHandler):
             self._send_file(fp, cache_control="no-store", download_name=dl_name)
             return
 
+        m_rs = re.match(r"^/api/ref-sheet/([a-zA-Z0-9_-]+)$", path)
+        if m_rs:
+            model_id = m_rs.group(1)
+            mode = qs.get("mode", ["textured"])[0].strip().lower()
+            if mode not in ("textured", "clay"):
+                mode = "textured"
+            resolved = _resolve_model_entry(model_id)
+            if not resolved:
+                self._send_json({"error": "Model not found"}, 404)
+                return
+            folder, files, _builtin = resolved
+            glb_p = files.get("baked") or files.get("rigged") or files.get("animated") or files.get("raw")
+            if not glb_p or not glb_p.is_file():
+                self._send_json({"error": "No GLB mesh available for 4-View Sheet."}, 404)
+                return
+            try:
+                out_png = folder / f"_ref_sheet_{mode}.png"
+                render_4view_sheet(
+                    glb_p,
+                    out_png,
+                    atlas_path=files.get("atlas"),
+                    cell_size=512,
+                    mode=mode,
+                )
+                dl = f"{model_id}_4view_{mode}.png" if qs.get("download", ["0"])[0] == "1" else None
+                self._send_file(out_png, cache_control="no-store", download_name=dl)
+            except Exception as e:
+                self._send_json({"error": str(e)}, 500)
+            return
+
+        m_uv = re.match(r"^/api/uv-template/([a-zA-Z0-9_-]+)$", path)
+        if m_uv:
+            model_id = m_uv.group(1)
+            overlay = qs.get("atlas", ["1"])[0] != "0"
+            resolved = _resolve_model_entry(model_id)
+            if not resolved:
+                self._send_json({"error": "Model not found"}, 404)
+                return
+            folder, files, _builtin = resolved
+            glb_p = files.get("baked") or files.get("rigged") or files.get("animated")
+            if not glb_p or not glb_p.is_file():
+                self._send_json({"error": "No baked GLB available for UV template."}, 404)
+                return
+            try:
+                out_png = folder / ("_uv_template_atlas.png" if overlay else "_uv_template_wire.png")
+                build_uv_template_png(glb_p, out_png, atlas_path=files.get("atlas"), tex_size=1024, overlay_atlas=overlay)
+                dl = f"{model_id}_uv_wire.png" if qs.get("download", ["0"])[0] == "1" else None
+                self._send_file(out_png, cache_control="no-store", download_name=dl)
+            except Exception as e:
+                self._send_json({"error": str(e)}, 500)
+            return
+
         self._send_json({"error": "Not found"}, 404)
 
     def do_POST(self) -> None:
-        global STORAGE_DIR
+        global STORAGE_DIR, REQ_DEVICE
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
@@ -1546,6 +1785,9 @@ class StudioHandler(BaseHTTPRequestHandler):
             model_id = str(body.get("model_id") or "").strip() or None
             prompt = str(body.get("prompt") or "").strip()
             seed = int(body.get("seed", 42))
+            quality = str(body.get("quality") or "balanced").strip().lower()
+            if quality not in MV_QUALITY_STEPS:
+                quality = "balanced"
             overwrite = bool(body.get("overwrite", False))
             auto_rebake = bool(body.get("auto_rebake", False))
 
@@ -1604,7 +1846,7 @@ class StudioHandler(BaseHTTPRequestHandler):
                 })
             threading.Thread(
                 target=_run_mv_views_job,
-                args=(model_id, model_folder, src_path, tmp_dir, prompt, seed, overwrite, auto_rebake, rebake_cfg),
+                args=(model_id, model_folder, src_path, tmp_dir, prompt, seed, overwrite, auto_rebake, rebake_cfg, quality),
                 daemon=True,
             ).start()
             self._send_json({"ok": True, "status": "running", "kind": job_kind, "model_id": model_id}, 202)
@@ -1801,8 +2043,17 @@ class StudioHandler(BaseHTTPRequestHandler):
             anim_clips = [str(c) for c in raw_clips if str(c) in ANIM_VALID_CLIPS] if isinstance(raw_clips, list) else list(ANIM_DEFAULT_CLIPS)
 
             ext_tmp_path: Optional[Path] = None
+            ext_is_temp = True
+            lib_rel = raw_anim.get("anim_library_rel") if auto_animate else None
             ext_data_url = raw_anim.get("external_data_url") if auto_animate else None
-            if ext_data_url:
+            if lib_rel:
+                resolved_lib = _resolve_anim_library_file(str(lib_rel))
+                if resolved_lib:
+                    ext_tmp_path = resolved_lib
+                    ext_is_temp = False
+                else:
+                    _append_log(f"[STUDIO] Anim library clip not found: {lib_rel}")
+            elif ext_data_url:
                 try:
                     fname = str(raw_anim.get("external_filename") or "clip.glb").lower()
                     ext = ".fbx" if fname.endswith(".fbx") else (".gltf" if fname.endswith(".gltf") else ".glb")
@@ -1819,11 +2070,12 @@ class StudioHandler(BaseHTTPRequestHandler):
                 "clips": anim_clips,
                 "in_place": bool(raw_anim.get("in_place", True)),
                 "external_anim_path": str(ext_tmp_path) if ext_tmp_path else None,
+                "external_anim_is_temp": ext_is_temp,
             }
 
             with JOB_LOCK:
                 if JOB_STATE["status"] == "running":
-                    if ext_tmp_path and ext_tmp_path.is_file():
+                    if ext_is_temp and ext_tmp_path and ext_tmp_path.is_file():
                         ext_tmp_path.unlink(missing_ok=True)
                     self._send_json({"error": "Another job is already running."}, 409)
                     return
@@ -1997,6 +2249,21 @@ class StudioHandler(BaseHTTPRequestHandler):
             self._send_json({"model_id": src_id, "status": "running"}, 202)
             return
 
+        if path == "/api/anim-library/import":
+            fname = str(body.get("filename") or "").strip()
+            data_url = str(body.get("data_url") or "")
+            if not fname or not data_url:
+                self._send_json({"ok": False, "error": "Missing animation filename or file data."}, 400)
+                return
+            try:
+                payload_b64 = data_url.split(",", 1)[1] if "," in data_url else data_url
+                raw_bytes = base64.b64decode(payload_b64)
+                res = _import_anim_library_bytes(fname, raw_bytes)
+                self._send_json(res, 200)
+            except Exception as e:
+                self._send_json({"ok": False, "error": str(e)}, 400)
+            return
+
         if path == "/api/animate":
             if _is_job_running():
                 self._send_json({"error": "Another job is already running."}, 409)
@@ -2014,7 +2281,15 @@ class StudioHandler(BaseHTTPRequestHandler):
             clips = [str(c) for c in raw_clips if str(c) in ANIM_VALID_CLIPS] if isinstance(raw_clips, list) else list(ANIM_DEFAULT_CLIPS)
 
             ext_tmp_path: Optional[Path] = None
-            if body.get("external_data_url"):
+            ext_is_temp = True
+            if body.get("anim_library_rel"):
+                resolved_lib = _resolve_anim_library_file(str(body["anim_library_rel"]))
+                if not resolved_lib:
+                    self._send_json({"error": "Selected CC0 library animation file was not found."}, 404)
+                    return
+                ext_tmp_path = resolved_lib
+                ext_is_temp = False
+            elif body.get("external_data_url"):
                 try:
                     fname = str(body.get("external_filename") or "clip.glb").lower()
                     ext = ".fbx" if fname.endswith(".fbx") else (".gltf" if fname.endswith(".gltf") else ".glb")
@@ -2032,7 +2307,7 @@ class StudioHandler(BaseHTTPRequestHandler):
                 return
             with JOB_LOCK:
                 if JOB_STATE["status"] == "running":
-                    if ext_tmp_path and ext_tmp_path.is_file():
+                    if ext_is_temp and ext_tmp_path and ext_tmp_path.is_file():
                         ext_tmp_path.unlink(missing_ok=True)
                     self._send_json({"error": "Another job is already running."}, 409)
                     return
@@ -2047,13 +2322,18 @@ class StudioHandler(BaseHTTPRequestHandler):
                 "clips": clips,
                 "in_place": bool(body.get("in_place", True)),
                 "external_anim_path": str(ext_tmp_path) if ext_tmp_path else None,
+                "external_anim_is_temp": ext_is_temp,
             }
             threading.Thread(target=_run_animate_job, args=(src_id, folder, anim_cfg), daemon=True).start()
             self._send_json({"model_id": src_id, "status": "running"}, 202)
             return
 
         if path == "/api/export-pack":
+            if _is_job_running():
+                self._send_json({"error": "Another job is already running."}, 409)
+                return
             model_id = str(body.get("model_id") or "")
+            engine = str(body.get("engine") or "generic").strip().lower()
             resolved = _resolve_model_entry(model_id)
             if not resolved:
                 self._send_json({"error": "Model not found."}, 404)
@@ -2061,11 +2341,125 @@ class StudioHandler(BaseHTTPRequestHandler):
             folder, _files, _is_builtin = resolved
             out_zip = folder / "gamepack.zip"
             try:
-                res = export_game_pack(folder, model_id, out_zip, on_line=_append_log, on_proc=_set_active_proc)
+                res = export_game_pack(folder, model_id, out_zip, engine=engine, on_line=_append_log, on_proc=_set_active_proc)
                 res["download_url"] = f"/api/files/{model_id}/gamepack?download=1"
                 self._send_json(res, 200)
             except Exception as e:
                 self._send_json({"error": str(e)}, 500)
+            return
+
+        if path == "/api/ref-sheet/import":
+            model_id = str(body.get("model_id") or "")
+            data_url = str(body.get("image_data_url") or "")
+            if not data_url.startswith("data:image/"):
+                self._send_json({"ok": False, "error": "Missing 4-view sheet image."}, 400)
+                return
+            resolved = _resolve_model_entry(model_id)
+            if not resolved:
+                self._send_json({"ok": False, "error": "Model not found."}, 404)
+                return
+            folder, _files, builtin = resolved
+            if builtin:
+                self._send_json({"ok": False, "error": "Built-in models are read-only."}, 400)
+                return
+            try:
+                raw_sheet = folder / "_ref_sheet_imported.png"
+                _decode_data_url_to_png(data_url, raw_sheet)
+                saved = slice_4view_sheet(raw_sheet, folder)
+                views_b64: Dict[str, str] = {}
+                for slot, fp in saved.items():
+                    views_b64[slot] = "data:image/png;base64," + base64.b64encode(fp.read_bytes()).decode("ascii")
+                self._send_json({"ok": True, "model_id": model_id, "views": views_b64})
+            except Exception as e:
+                self._send_json({"ok": False, "error": str(e)}, 500)
+            return
+
+        if path == "/api/atlas-save":
+            model_id = str(body.get("model_id") or "")
+            data_url = str(body.get("atlas_data_url") or "")
+            if not data_url.startswith("data:image/"):
+                self._send_json({"ok": False, "error": "Missing atlas image data."}, 400)
+                return
+            resolved = _resolve_model_entry(model_id)
+            if not resolved:
+                self._send_json({"ok": False, "error": "Model not found."}, 404)
+                return
+            folder, _files, builtin = resolved
+            if builtin:
+                self._send_json({"ok": False, "error": "Built-in models are read-only."}, 400)
+                return
+            atlas_p = folder / "atlas.png"
+            try:
+                _decode_data_url_to_png(data_url, atlas_p)
+                png_bytes = atlas_p.read_bytes()
+                updated = []
+                for gname in ("model.glb", "rigged.glb", "animated.glb"):
+                    gp = folder / gname
+                    if gp.is_file() and replace_glb_albedo_png(gp, png_bytes):
+                        updated.append(gname)
+                self._send_json({"ok": True, "model_id": model_id, "updated_glbs": updated})
+            except Exception as e:
+                self._send_json({"ok": False, "error": str(e)}, 500)
+            return
+
+        if path == "/api/settings":
+            if _is_job_running():
+                self._send_json({"ok": False, "error": "Wait for the active job to finish before changing settings."}, 409)
+                return
+            cfg = _load_studio_config()
+            if "weights_dir" in body and str(body["weights_dir"]).strip():
+                wd = Path(str(body["weights_dir"]).strip()).expanduser().resolve()
+                wd.mkdir(parents=True, exist_ok=True)
+                cfg["weights_dir"] = str(wd)
+                os.environ["TRIPOSG_WEIGHTS_DIR"] = str(wd)
+            if "output_dir" in body and str(body["output_dir"]).strip():
+                od = Path(str(body["output_dir"]).strip()).expanduser().resolve()
+                od.mkdir(parents=True, exist_ok=True)
+                cfg["output_dir"] = str(od)
+                STORAGE_DIR = od
+            if "device" in body and str(body["device"]).strip().lower() in ("auto", "cuda", "xpu", "mps", "cpu"):
+                dev = str(body["device"]).strip().lower()
+                cfg["device"] = dev
+                REQ_DEVICE = dev
+                os.environ["TRIPOSG_DEVICE"] = dev
+            if "blender_bin" in body:
+                bb = str(body["blender_bin"]).strip()
+                cfg["blender_bin"] = bb
+                if bb and Path(bb).is_file():
+                    os.environ["BLENDER_BIN"] = bb
+            if isinstance(body.get("prefs"), dict):
+                prefs = {**DEFAULT_PREFS, **(cfg.get("prefs") if isinstance(cfg.get("prefs"), dict) else {})}
+                for k in ("visual_style", "uv_mode", "mv_quality"):
+                    if k in body["prefs"]:
+                        prefs[k] = str(body["prefs"][k])
+                if "target_faces" in body["prefs"]:
+                    prefs["target_faces"] = max(400, min(25000, int(body["prefs"]["target_faces"])))
+                if "mirror_side" in body["prefs"]:
+                    prefs["mirror_side"] = bool(body["prefs"]["mirror_side"])
+                cfg["prefs"] = prefs
+            _save_studio_config(cfg)
+            weights_dir = Path(os.environ.get("TRIPOSG_WEIGHTS_DIR") or (HERE / "weights")).resolve()
+            self._send_json({
+                "ok": True,
+                "models": _list_models(),
+                "rig_presets": _load_rig_presets(),
+                "caches": scan_caches(weights_dir, STORAGE_DIR),
+                "prefs": {**DEFAULT_PREFS, **(cfg.get("prefs") if isinstance(cfg.get("prefs"), dict) else {})},
+            })
+            return
+
+        if path == "/api/cache/clean":
+            if _is_job_running():
+                self._send_json({"ok": False, "error": "Wait for the active job to finish before cleaning caches."}, 409)
+                return
+            target = str(body.get("target") or "").strip().lower()
+            res = clean_cache(target)
+            if not res.get("ok"):
+                self._send_json(res, 400)
+                return
+            weights_dir = Path(os.environ.get("TRIPOSG_WEIGHTS_DIR") or (HERE / "weights")).resolve()
+            res["caches"] = scan_caches(weights_dir, STORAGE_DIR)
+            self._send_json(res, 200)
             return
 
         if path == "/api/mirror":

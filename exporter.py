@@ -294,14 +294,157 @@ def _run_blender_script(
         return parsed
 
 
+def replace_glb_albedo_png(glb_path: Path | str, png_bytes: bytes) -> bool:
+    """Replace the embedded baseColor PNG inside a standard GLB in-place (~0.02s, no Blender needed).
+
+    Returns True when updated cleanly, False if the GLB uses external/non-PNG textures.
+    """
+    import struct
+
+    gp = Path(glb_path).resolve()
+    if not gp.is_file() or not png_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return False
+    raw = gp.read_bytes()
+    if len(raw) < 20:
+        return False
+    magic, version, _total_len = struct.unpack_from("<III", raw, 0)
+    if magic != 0x46546C67 or version != 2:
+        return False
+    j_len, j_type = struct.unpack_from("<II", raw, 12)
+    if j_type != 0x4E4F534A or 20 + j_len > len(raw):
+        return False
+    gltf = json.loads(raw[20 : 20 + j_len].decode("utf-8"))
+    bin_hdr_off = 20 + j_len
+    if bin_hdr_off + 8 > len(raw):
+        return False
+    b_len, b_type = struct.unpack_from("<II", raw, bin_hdr_off)
+    if b_type != 0x004E4942:
+        return False
+    bin_data = bytearray(raw[bin_hdr_off + 8 : bin_hdr_off + 8 + b_len])
+
+    # Locate baseColorTexture image index
+    img_idx = None
+    for mat in gltf.get("materials") or []:
+        pbr = mat.get("pbrMetallicRoughness") or {}
+        bct = pbr.get("baseColorTexture") or {}
+        if "index" in bct:
+            tex_i = int(bct["index"])
+            textures = gltf.get("textures") or []
+            if 0 <= tex_i < len(textures) and "source" in textures[tex_i]:
+                img_idx = int(textures[tex_i]["source"])
+                break
+    if img_idx is None:
+        return False
+    images = gltf.get("images") or []
+    if not (0 <= img_idx < len(images)):
+        return False
+    img_def = images[img_idx]
+    if "bufferView" not in img_def or img_def.get("mimeType") not in (None, "image/png"):
+        return False
+    bv_idx = int(img_def["bufferView"])
+    bvs = gltf.get("bufferViews") or []
+    if not (0 <= bv_idx < len(bvs)):
+        return False
+    bv = bvs[bv_idx]
+    old_off = int(bv.get("byteOffset", 0))
+    old_len = int(bv.get("byteLength", 0))
+    if old_off + old_len > len(bin_data):
+        return False
+
+    # Replace slice and pad to 4-byte boundary so all subsequent bufferViews stay aligned
+    pad_old = (4 - (old_len % 4)) % 4
+    old_span_end = min(len(bin_data), old_off + old_len + pad_old)
+    pad_new = (4 - (len(png_bytes) % 4)) % 4
+    new_chunk = png_bytes + (b"\x00" * pad_new)
+    delta = len(new_chunk) - (old_span_end - old_off)
+
+    new_bin = bytes(bin_data[:old_off]) + new_chunk + bytes(bin_data[old_span_end:])
+    bv["byteLength"] = len(png_bytes)
+    img_def["mimeType"] = "image/png"
+    for i, other in enumerate(bvs):
+        if i == bv_idx:
+            continue
+        o_off = int(other.get("byteOffset", 0))
+        if o_off >= old_span_end:
+            other["byteOffset"] = o_off + delta
+    if gltf.get("buffers"):
+        gltf["buffers"][0]["byteLength"] = len(new_bin)
+
+    j_bytes = json.dumps(gltf, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    j_pad = (4 - (len(j_bytes) % 4)) % 4
+    j_bytes += b" " * j_pad
+    b_pad = (4 - (len(new_bin) % 4)) % 4
+    new_bin += b"\x00" * b_pad
+
+    total = 12 + 8 + len(j_bytes) + 8 + len(new_bin)
+    out_bytes = (
+        struct.pack("<III", 0x46546C67, 2, total)
+        + struct.pack("<II", len(j_bytes), 0x4E4F534A)
+        + j_bytes
+        + struct.pack("<II", len(new_bin), 0x004E4942)
+        + new_bin
+    )
+    tmp_p = gp.with_suffix(".glb.tmp")
+    tmp_p.write_bytes(out_bytes)
+    tmp_p.replace(gp)
+    return True
+
+
+_GODOT_HUMANOID_MAP: Dict[str, str] = {
+    "Root": "Root",
+    "Hips": "Hips",
+    "Spine": "Spine",
+    "Chest": "Chest",
+    "UpperChest": "UpperChest",
+    "Neck": "Neck",
+    "Head": "Head",
+    "LeftShoulder": "LeftShoulder",
+    "LeftUpperArm": "LeftUpperArm",
+    "LeftLowerArm": "LeftLowerArm",
+    "LeftHand": "LeftHand",
+    "RightShoulder": "RightShoulder",
+    "RightUpperArm": "RightUpperArm",
+    "RightLowerArm": "RightLowerArm",
+    "RightHand": "RightHand",
+    "LeftUpperLeg": "LeftUpperLeg",
+    "LeftLowerLeg": "LeftLowerLeg",
+    "LeftFoot": "LeftFoot",
+    "LeftToes": "LeftToes",
+    "RightUpperLeg": "RightUpperLeg",
+    "RightLowerLeg": "RightLowerLeg",
+    "RightFoot": "RightFoot",
+    "RightToes": "RightToes",
+}
+
+
+def _build_godot_bonemap_tres(bone_names: List[str]) -> str:
+    lines = [
+        '[gd_resource type="BoneMap" load_steps=2 format=3]',
+        "",
+        '[sub_resource type="SkeletonProfileHumanoid" id="SkeletonProfileHumanoid_1"]',
+        "",
+        "[resource]",
+        'profile = SubResource("SkeletonProfileHumanoid_1")',
+    ]
+    present = {b.lower(): b for b in bone_names}
+    for prof_name, target in _GODOT_HUMANOID_MAP.items():
+        if target.lower() in present:
+            lines.append(f'bone_map/{prof_name} = &"{present[target.lower()]}"')
+    return "\n".join(lines) + "\n"
+
+
 def export_game_pack(
     folder: Path | str,
     model_id: str,
     out_zip: Path | str,
+    engine: str = "generic",
     on_line: Optional[Callable[[str], None]] = None,
     on_proc: Optional[Callable[[Optional[subprocess.Popen[str]]], None]] = None,
 ) -> Dict[str, Any]:
-    """Bundle LOD0, LOD1, LOD2, convex collider, textures, and manifest.json into a single game-ready .zip."""
+    """Bundle LOD0, LOD1, LOD2, convex collider, textures, engine profile helpers, and manifest.json."""
+    eng = str(engine or "generic").strip().lower()
+    if eng not in ("generic", "godot4", "unity", "unreal"):
+        eng = "generic"
     src_dir = Path(folder).resolve()
     zip_path = Path(out_zip).resolve()
     slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", model_id).strip("_") or "asset"
@@ -347,6 +490,7 @@ def export_game_pack(
             "model_id": model_id,
             "name": meta.get("name", model_id),
             "mode": meta.get("mode"),
+            "engine_profile": eng,
             "params": meta.get("params"),
             "lod0_source": lod0_src.name,
             "lods": stats,
@@ -359,6 +503,7 @@ def export_game_pack(
             "collider": f"{slug}-convcolonly",
         }
 
+        bone_names = list((meta.get("rig") or {}).get("bone_names") or [])
         zip_path.parent.mkdir(parents=True, exist_ok=True)
         with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
             zf.write(lod0_src, f"{slug}/LOD0.glb")
@@ -368,14 +513,47 @@ def export_game_pack(
                 zf.write(lod2, f"{slug}/LOD2.glb")
             if col.is_file():
                 zf.write(col, f"{slug}/collider_convex.glb")
-            for tex_name in ("atlas.png", "normal_atlas.png", "roughness_atlas.png"):
+            for tex_name in ("atlas.png", "normal_atlas.png", "roughness_atlas.png", "metallic_atlas.png"):
                 tp = src_dir / tex_name
                 if tp.is_file():
                     zf.write(tp, f"{slug}/textures/{tex_name}")
+            if eng == "godot4":
+                if bone_names:
+                    zf.writestr(f"{slug}/godot/BoneMap_Humanoid.tres", _build_godot_bonemap_tres(bone_names))
+                zf.writestr(
+                    f"{slug}/godot/IMPORT_README.txt",
+                    "Godot 4 Import Guide\n"
+                    "- Drop LOD0.glb (and collider_convex.glb if static) into res://assets/.\n"
+                    "- Godot automatically recognizes the '-convcolonly' convex hull collider.\n"
+                    "- For humanoid rigs, assign godot/BoneMap_Humanoid.tres in Advanced Import > Skeleton3D.\n",
+                )
+            elif eng == "unity":
+                umap = {k: v for k, v in _GODOT_HUMANOID_MAP.items() if v in bone_names}
+                zf.writestr(f"{slug}/unity/humanoid_map.json", json.dumps({"scale": 1.0, "bones": umap}, indent=2))
+                zf.writestr(
+                    f"{slug}/unity/IMPORT_README.txt",
+                    "Unity Import Guide\n"
+                    "- Use glTFast (or Unity GLTF Importer) to import LOD0.glb / LOD1.glb / LOD2.glb at scale 1.0.\n"
+                    "- Wire collider_convex.glb as a MeshCollider (Convex=true).\n"
+                    "- See unity/humanoid_map.json for Humanoid bone name mapping.\n",
+                )
+            elif eng == "unreal":
+                zf.writestr(
+                    f"{slug}/unreal/import_settings.json",
+                    json.dumps({"scale_meters_to_cm": 100.0, "collider_prefix": f"UCX_{slug}_01", "bones": bone_names}, indent=2),
+                )
+                zf.writestr(
+                    f"{slug}/unreal/IMPORT_README.txt",
+                    "Unreal Engine 5 Import Guide\n"
+                    "- Import LOD0.glb via Interchange glTF importer (scale 100x meters -> cm is applied automatically).\n"
+                    "- Import LOD1.glb / LOD2.glb into the LOD slots of the Static/Skeletal Mesh.\n"
+                    f"- Rename collider mesh to UCX_{slug}_01 for automatic convex collision.\n",
+                )
             zf.writestr(f"{slug}/manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
 
     return {
         "ok": True,
+        "engine": eng,
         "zip_path": str(zip_path),
         "bytes": zip_path.stat().st_size,
         "lods": stats,
