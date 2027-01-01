@@ -338,11 +338,12 @@
               <input id="gen-steps" class="text-input" type="number" min="10" max="60" value="35" />
             </div>
             <div>
-              <label class="field-label" for="gen-octree">Octree</label>
+              <label class="field-label" for="gen-octree">Octree <span class="help-q" tabindex="0" data-help-tip="gen-octree">?</span></label>
               <select id="gen-octree" class="select-input">
                 <option value="7">7 (fast)</option>
-                <option value="8" selected>8 (sharp)</option>
+                <option value="8" selected>8 (balanced)</option>
                 <option value="9">9 (ultra)</option>
+                <option value="10">10 (exp.)</option>
               </select>
             </div>
             <div>
@@ -1114,10 +1115,22 @@
             </select>
           </div>
         </div>
-        <label class="check-row" style="font-size:11.5px;">
-          <input id="set-pref-mirror-side" type="checkbox" checked />
-          <span>Auto-mirror single side view (<code>LEFT ↔ RIGHT</code>) inside <strong>Seamless Blend</strong></span>
-        </label>
+        <div class="two-col">
+          <div>
+            <label class="field-label" for="set-pref-octree">Default Octree Depth</label>
+            <select id="set-pref-octree" class="select-input">
+              <option value="0">Auto (9 on ≥10 GB VRAM, else 8)</option>
+              <option value="7">7 (fast, low RAM)</option>
+              <option value="8">8 (balanced)</option>
+              <option value="9">9 (ultra, dense=8 on ≥10 GB)</option>
+              <option value="10">10 (experimental, heavy RAM/VRAM)</option>
+            </select>
+          </div>
+          <label class="check-row" style="font-size:11.5px;align-self:end;padding-bottom:6px;">
+            <input id="set-pref-mirror-side" type="checkbox" checked />
+            <span>Auto-mirror <code>LEFT ↔ RIGHT</code> in <strong>Seamless Blend</strong></span>
+          </label>
+        </div>
         <div class="cache-panel">
           <div class="panel-head" style="margin-bottom:4px;"><span>DISK &amp; CACHE USAGE</span><span id="cache-total-hint" class="hint">—</span></div>
           <div id="cache-rows" class="cache-rows"></div>

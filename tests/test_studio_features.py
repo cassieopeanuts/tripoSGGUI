@@ -254,6 +254,17 @@ class TestStudioConfigAndPresets(unittest.TestCase):
         self.assertEqual(mv_views.QUALITY_STEPS["balanced"], 20)
         self.assertEqual(mv_views.QUALITY_STEPS["quality"], 28)
 
+    def test_octree_dense_depth_and_default_pref(self):
+        import studio_config
+        import worker
+
+        self.assertEqual(studio_config.DEFAULT_PREFS["octree_depth"], 0)
+        self.assertEqual(worker._compute_dense_depth(7, 12000.0), 7)
+        self.assertEqual(worker._compute_dense_depth(8, 12000.0), 7)
+        self.assertEqual(worker._compute_dense_depth(9, 11946.0), 8)  # Arc B580 / >=10GB VRAM
+        self.assertEqual(worker._compute_dense_depth(9, 8000.0), 7)   # tighter 8GB GPU
+        self.assertEqual(worker._compute_dense_depth(10, 24000.0), 8)
+
 
 if __name__ == "__main__":
     unittest.main()

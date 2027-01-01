@@ -20,6 +20,7 @@ DEFAULT_PREFS: Dict[str, Any] = {
     "uv_mode": "blend",
     "mv_quality": "balanced",
     "mirror_side": True,
+    "octree_depth": 0,  # 0 = Auto (9 on >=10GB VRAM / >=24GB unified RAM, else 8)
 }
 
 # Built-in starter bone-offset presets (never overwrite user-saved _rig_presets.json)

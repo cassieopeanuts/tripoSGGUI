@@ -1991,7 +1991,7 @@ class StudioHandler(BaseHTTPRequestHandler):
             def_h = 0.42 if mode == "hand" else (0.38 if mode == "head" else (1.0 if mode == "prop" else 1.75))
             params = {
                 "steps": max(5, min(100, int(body.get("steps", 35)))),
-                "octree_depth": int(body.get("octree_depth", 8)) if int(body.get("octree_depth", 8)) in (7, 8, 9) else 8,
+                "octree_depth": int(body.get("octree_depth", 8)) if int(body.get("octree_depth", 8)) in (7, 8, 9, 10) else 8,
                 "seed": int(body.get("seed", 42)),
                 "target_faces": max(0, min(100000, int(body.get("target_faces", def_faces)))),
                 "target_height": max(0.05, min(20.0, float(body.get("target_height", def_h)))),
@@ -2147,7 +2147,7 @@ class StudioHandler(BaseHTTPRequestHandler):
             auto_pbr = bool(body.get("auto_pbr", False))
             params = {
                 "steps": int(body.get("steps", 35)),
-                "octree_depth": int(body.get("octree_depth", 8)),
+                "octree_depth": int(body.get("octree_depth", 8)) if int(body.get("octree_depth", 8)) in (7, 8, 9, 10) else 8,
                 "seed": int(body.get("seed", 42)),
                 "target_faces": max(0, min(100000, int(body.get("target_faces", 6000 if mode in ("prop", "modular") else 8000)))),
                 "target_height": max(0.05, min(20.0, float(body.get("target_height", 0.42 if mode == "hand" else (1.0 if mode == "prop" else 1.75))))),
@@ -2436,6 +2436,9 @@ class StudioHandler(BaseHTTPRequestHandler):
                     prefs["target_faces"] = max(400, min(25000, int(body["prefs"]["target_faces"])))
                 if "mirror_side" in body["prefs"]:
                     prefs["mirror_side"] = bool(body["prefs"]["mirror_side"])
+                if "octree_depth" in body["prefs"]:
+                    od_v = int(body["prefs"]["octree_depth"])
+                    prefs["octree_depth"] = od_v if od_v in (0, 7, 8, 9, 10) else 0
                 cfg["prefs"] = prefs
             _save_studio_config(cfg)
             weights_dir = Path(os.environ.get("TRIPOSG_WEIGHTS_DIR") or (HERE / "weights")).resolve()
@@ -2563,7 +2566,7 @@ class StudioHandler(BaseHTTPRequestHandler):
                         vs = "pbr_clean"
                     params = {
                         "steps": max(5, min(100, int(settings.get("steps", 35)))),
-                        "octree_depth": int(settings.get("octree_depth", 8)),
+                        "octree_depth": int(settings.get("octree_depth", 8)) if int(settings.get("octree_depth", 8)) in (7, 8, 9, 10) else 8,
                         "seed": int(settings.get("seed", 42)),
                         "target_faces": int(settings.get("target_faces", 6000)),
                         "target_height": float(settings.get("target_height", 1.0)),

@@ -105,6 +105,10 @@ export const HELP_TIPS = {
     title: 'CC0 Animation Library (1-Click Drop)',
     text: 'Drop downloaded Quaternius, KayKit, or Mesh2Motion .zip packs (or single .glb/.gltf/.fbx files) once into anim_library/. Click any clip to instantly attach it for retargeting onto your character!',
   },
+  'gen-octree': {
+    title: 'Octree Resolution (7–10)',
+    text: 'Controls 3D SDF extraction detail. 8 (256³) is fast & light on RAM. 9 (512³, auto-selected on ≥10 GB VRAM / ≥24 GB unified Macs) uses dense_depth=8 like upstream TripoSG for crisper thin gaps & hands. 10 (1024³ experimental) creates huge meshes & heavy RAM spikes — rarely un-fuses full-body hands because the 512×512 input image is the limit.',
+  },
   'btn-storage-dir': {
     title: 'Saved Assets Folder',
     text: 'Choose where generated models, rigs, animations, and custom bone presets are stored. Persists across restarts (unless overridden by TRIPOSG_OUTPUT_DIR).',

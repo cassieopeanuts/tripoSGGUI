@@ -4,7 +4,7 @@ A **100% offline, MIT-licensed, cross-GPU / cross-OS** local web GUI for turning
 
 No subscriptions, no cloud credits, no CDN requests, no non-commercial weights.
 
-![TripoSG Studio v1.5.0](docs/screenshot_studio.png)
+![TripoSG Studio v1.5.0 — 3-column workspace with 4-view + dual normal PBR cat & Skeleton Blueprint](docs/screenshot_studio.png)
 
 ---
 
@@ -17,6 +17,8 @@ No subscriptions, no cloud credits, no CDN requests, no non-commercial weights.
 - **Direct 3D Raycast Seam Painting (`Paint 3D`, `static/paint3d.js`) & 2D Seam Paint (`static/tex_paint.js`)**:
   - Orbit under arms or between legs and paint/soften/Alt-pick directly onto the live 3D `CanvasTexture` (**`Brush`**, **`Soften`**, **`Pick (Alt)`**, `Undo`/`Redo`, `Save 3D` in **~0.05s** via pure-Python `replace_glb_albedo_png()`).
   - Also accessible as a 2D canvas editor inside **`Atlas PNG` → `Paint / Fix Seams`** with **`Import PNG`** and **`UV Wireframe`** export.
+
+![Direct 3D Raycast Seam Painting (`Paint 3D`)](docs/screenshot_paint3d.png)
 - **4-View Sheet Round-Trip & Seamless Blend / Watertight Fixes (`baker.py`)**:
   - Export a pixel-locked 2×2 orthographic **`4-View Sheet (Nano Banana)`** (`Textured` or `Clay`), repaint it externally in Nano Banana or Photoshop, drop it back in to auto-slice `FRONT / BACK / LEFT / RIGHT`, and auto `Re-Bake`.
   - Added coarse-to-fine IoU silhouette alignment (`_fit_silhouette_shift()`), eroded occlusion mask (`zbuf_occ`) + `ztri` self-hit exemption, strict side-view visibility weighting (eliminates ghost paws/limbs on ribcage), adaptive Smart UV (`48°` / `margin=0.003` for `<=12k` 4-view models, `66°` for dense/`Front+Back` sculpts) with `10 px` bounded Voronoi gutter bleed, `_check_side_alignment()`, and `mirror_side=True`.
@@ -134,7 +136,7 @@ No subscriptions, no cloud credits, no CDN requests, no non-commercial weights.
   | `pixel_3d` | Flat • 24-bit • Nearest | 4,000 tris • 256 px |
 - **Asset Type Presets:** `Creature`, `Prop`, `Hand`, `Head`, `Modular`, `Raw Mesh` with **`Scale By`** (`Vertical Height`, `Longest Axis`, `Modular Grid Snap`), **`Pivot Origin`** (`Floor`, `Center`, `Grip / Handle`, `Wrist / Cuff`), **`UV Projection`** (**`Seamless Blend (Smart UV)`** default, `Front / Back`, `4-View`, `Box / Tri-Planar`), **`Mesh Repair`** (`Auto (Watertight)`, `Solidify`, `Voxel Remesh`, `Direct Collapse`), exact-count 2-stage triangulated decimation, and optional **`gltfpack`** compression.
 
-![Live Cutout Mask Preview](docs/screenshot_mask_preview.png)
+![Live Cutout Mask Preview — hanging plant interior macramé holes](docs/screenshot_mask_preview.png)
 
 ### 2. Multi-Archetype Auto-Rigger & Draggable Rig Guide (`rigging.py`)
 Writes `rigged.glb` alongside `model.glb` without modifying the original, preserves UVs & Nearest filtering, repairs unweighted verts, and records topology/weight stats in `meta.json`:
@@ -158,7 +160,7 @@ Writes `rigged.glb` alongside `model.glb` without modifying the original, preser
 - **Interactive 3D Rig Guide:** live-editable joint dots (drag to override `Bone.head`/`tail`, right-click dot to reset, **`Ctrl+Z` / `Ctrl+Y` Undo/Redo**), parametric offset sliders, **Save Preset** for reusable **`Saved Custom Presets`**, and **Weight Heatmap** toggle (`Weights`).
 - **Optional CUDA Worker Hook (`TRIPOSG_UNIRIG_CMD`):** select `UniRig Worker (CUDA)` in `Rig Engine` to delegate rigging to an external script receiving `--input`, `--output`, `--preset` (shows an inline warning if unconfigured; use `Blender Auto (CPU)` on Intel Arc / Apple Silicon / CPU).
 
-![Rig Guide with Live Weight Heatmap](docs/screenshot_rig_heatmap.png)
+![Skeleton Blueprint Preview + 3D Rig Guide with Live Weight Heatmap](docs/screenshot_rig_heatmap.png)
 
 ### 3. Procedural Animation Baker & Retargeter (`animator.py`)
 Exports multi-clip **`animated.glb`** (Blender slotted Actions + NLA tracks — **41 built-in procedural clips**):
@@ -167,6 +169,8 @@ Exports multi-clip **`animated.glb`** (Blender slotted Actions + NLA tracks — 
 - **Head / Bust:** `Talk`, `Nod`, `Look_Around`, `Open_Wide`
 - **1-Click CC0 Library (`anim_library/`) & External Retargeter** — open **`CC0 Library`** to drag-and-drop downloaded `.zip` packs (or single `.glb`/`.gltf`/`.fbx` clips) from **[Quaternius Vol. 1 & 2](https://quaternius.com/)**, **[KayKit Character Animations](https://kaylousberg.itch.io/kaykit-animations)**, or **[Mesh2Motion](https://github.com/Mesh2Motion/mesh2motion-assets)**, then click any clip to retarget onto your rig (strips `mixamorig:`/`ValveBiped.`/`def_` prefixes, supports in-place root lock).
 
+![CC0 Animation Library (1-Click Drop)](docs/screenshot_anim_library.png)
+
 ### 4. Stage / Assembly Mode & Game-Engine Export (`exporter.py`)
 - **Stage Mode:** spawn multiple library models, transform with Three.js **`TransformControls`** (`G`/`R`/`S` + snap), parent to bones/sockets (`GripSocket`, `TipSocket`, `RightHand`, `LeftHand`, `Head`, etc.), apply **`GripSocket` Offset Presets** (`Sword Hilt`, `Torch`, `Pistol`, `Flask / Potion`), arrange **FPS Dual Hands** with 70° viewmodel camera, scrub synchronized clips, **Save / Load `*.stage.json`**, **Undo / Redo (`Ctrl+Z`/`Ctrl+Y`)**, and export a combined **`Stage_Scene` GLB**.
 - **Game Pack (`.zip`):** LOD0 / LOD1 / LOD2 + convex hull collider (`-convcolonly`) + PBR textures (`atlas`, `normal`, `roughness`, `metallic`) + engine profile helpers (**Godot 4** `BoneMap_Humanoid.tres`, **Unity** `humanoid_map.json`, **Unreal Engine 5** `import_settings.json` + `UCX_`, or **Generic**) + `manifest.json`.
@@ -174,7 +178,7 @@ Exports multi-clip **`animated.glb`** (Blender slotted Actions + NLA tracks — 
 - **Batch Queue:** sequential generation of up to 40 images with shared sidebar settings.
 - **Library Management:** **`Folder`** assets directory selector, inline **`Model Name`** rename (`Enter` / blur) + card **Rename (`✎`)** and **Delete (`×`)** modals, `STAGE` / `ANIM` / `RIG` badges, `+ New Model` button, **`? Guide`** tabbed help modal, and `Atlas PNG` inspector (`Albedo / Normal / Roughness / Metallic`).
 
-![Stage / Assembly Mode — FPS Dual Hands](docs/screenshot_stage.png)
+![Stage / Assembly Mode — multi-model animated cat bakery scene](docs/screenshot_stage.png)
 
 ### 5. Local Persistent Worker & Viewport
 - **Warm GPU Worker** (`worker.py`) keeps TripoSG weights warm in `fp16` across runs with live progress, **`Cancel`**, and always-visible **`VRAM Free` / `Unload GPU` / `GPU Busy`** status.

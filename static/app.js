@@ -961,6 +961,7 @@ function startNewModel(focusName = true) {
   if ($('vp-channel')) $('vp-channel').value = 'pbr';
   if ($('uv-mode')) $('uv-mode').value = 'blend';
   if ($('model-name')) $('model-name').value = '';
+  _applyRecommendedOctreeIfFresh();
   for (const s of ['front', 'back', 'left', 'right', 'top', 'normal', 'normal_back']) {
     setSlotPreview(s, null);
   }
@@ -1126,6 +1127,18 @@ function updateGpuPillWarm() {
   }
 }
 
+function _applyRecommendedOctreeIfFresh() {
+  const sel = $('gen-octree');
+  if (!sel) return;
+  const pref = Number(state.prefs?.octree_depth || 0);
+  if ([7, 8, 9, 10].includes(pref)) {
+    sel.value = String(pref);
+    return;
+  }
+  const rec = state.recommendedOctree || 8;
+  sel.value = String(rec);
+}
+
 async function refreshDoctor() {
   try {
     const d = await apiDoctor();
@@ -1134,6 +1147,10 @@ async function refreshDoctor() {
     state.workerWarm = !!d.worker_warm;
     state.unirigReady = !!d.unirig_ready;
     state.mvReady = !!d.mv_ready;
+    const vramMb = Math.max(Number(d.cuda_memory_mb || 0), Number(d.xpu_memory_mb || 0));
+    const mpsMb = Number(d.mps_memory_mb || 0);
+    state.recommendedOctree = (d.ready && (vramMb >= 10000 || mpsMb >= 24000)) ? 9 : 8;
+    if (!state.selectedModel) _applyRecommendedOctreeIfFresh();
     updateUnirigWarn();
     const dev = d.active_device || '';
     if (d.ready && dev === 'cuda' && d.cuda_available) {
@@ -2869,6 +2886,7 @@ async function openSettingsModal() {
       if ($('set-pref-style')) $('set-pref-style').value = state.prefs.visual_style || 'pbr_clean';
       if ($('set-pref-faces')) $('set-pref-faces').value = String(state.prefs.target_faces || 8000);
       if ($('set-pref-mvq')) $('set-pref-mvq').value = state.prefs.mv_quality || 'balanced';
+      if ($('set-pref-octree')) $('set-pref-octree').value = String(state.prefs.octree_depth ?? 0);
       if ($('set-pref-mirror-side')) $('set-pref-mirror-side').checked = state.prefs.mirror_side !== false;
     }
     _renderCacheRows(d.caches);
@@ -2890,6 +2908,7 @@ $('btn-settings-save')?.addEventListener('click', async () => {
       visual_style: $('set-pref-style')?.value || 'pbr_clean',
       target_faces: parseInt($('set-pref-faces')?.value || '8000', 10) || 8000,
       mv_quality: $('set-pref-mvq')?.value || 'balanced',
+      octree_depth: parseInt($('set-pref-octree')?.value || '0', 10) || 0,
       mirror_side: !!$('set-pref-mirror-side')?.checked,
     },
   };
@@ -2897,6 +2916,7 @@ $('btn-settings-save')?.addEventListener('click', async () => {
   if (!res.ok) { toast(res.data?.error || 'Could not save settings', 'err'); return; }
   state.prefs = { ...state.prefs, ...(res.data?.prefs || {}) };
   if ($('mv-quality')) $('mv-quality').value = state.prefs.mv_quality || 'balanced';
+  if (!state.selectedModel) _applyRecommendedOctreeIfFresh();
   state.models = res.data?.models || [];
   renderCustomRigPresets(res.data?.rig_presets || []);
   _renderCacheRows(res.data?.caches);
@@ -3060,6 +3080,7 @@ apiGetSettings().then((d) => {
   if (d?.prefs) {
     state.prefs = { ...state.prefs, ...d.prefs };
     if ($('mv-quality')) $('mv-quality').value = state.prefs.mv_quality || 'balanced';
+    if (!state.selectedModel) _applyRecommendedOctreeIfFresh();
   }
 }).catch(() => {});
 syncClipsForPreset(activeBaseRigPreset(), false);

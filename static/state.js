@@ -74,7 +74,8 @@ export const state = {
   rigRedo: [],
   customRigPresets: [],
   builtinRigPresets: [],
-  prefs: { visual_style: 'pbr_clean', target_faces: 8000, uv_mode: 'blend', mv_quality: 'balanced', mirror_side: true },
+  prefs: { visual_style: 'pbr_clean', target_faces: 8000, uv_mode: 'blend', mv_quality: 'balanced', mirror_side: true, octree_depth: 0 },
+  recommendedOctree: 8,
   unirigReady: false,
   mvReady: false,
 };

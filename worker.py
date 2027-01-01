@@ -324,6 +324,33 @@ def _load_pipeline(device: str, dtype: Any, dtype_name: str) -> Tuple[Any, float
     return pipe, load_s
 
 
+def _get_device_vram_mb(device: str) -> float:
+    try:
+        import torch
+
+        if device == "cuda" and torch.cuda.is_available():
+            return float(torch.cuda.get_device_properties(0).total_memory) / (1024.0 * 1024.0)
+        if device == "xpu" and hasattr(torch, "xpu") and torch.xpu.is_available():
+            return float(torch.xpu.get_device_properties(0).total_memory) / (1024.0 * 1024.0)
+        if device == "mps":
+            info = _apple_silicon_info()
+            return float(info.get("mps_memory_mb") or 0.0)
+    except Exception:
+        pass
+    return 0.0
+
+
+def _compute_dense_depth(octree_depth: int, vram_mb: float) -> int:
+    """Match upstream TripoSG dense=8 for octree>=9 on >=10GB VRAM; stay at 7 on tighter GPUs."""
+    if octree_depth <= 7:
+        return octree_depth
+    if octree_depth == 8:
+        return 7
+    if vram_mb >= 10000.0 or vram_mb <= 0.0:
+        return 8
+    return 7
+
+
 def _run_inference(
     pipe: Any,
     cfg: Dict[str, Any],
@@ -343,9 +370,19 @@ def _run_inference(
     guidance_scale = float(cfg.get("guidance_scale", 7.0))
     seed = int(cfg.get("seed", 42))
     octree_depth = int(cfg.get("octree_depth", 8))
+    if octree_depth not in (7, 8, 9, 10):
+        octree_depth = 8
     decoder = str(cfg.get("decoder", "hierarchical"))
     bg_remove = str(cfg.get("bg_remove", "auto"))
     save_preprocessed = cfg.get("save_preprocessed")
+
+    vram_mb = _get_device_vram_mb(device)
+    dense_depth = _compute_dense_depth(octree_depth, vram_mb)
+    if octree_depth == 10:
+        print(
+            "[TRIPOSG] Warning: octree=10 (1024^3 experimental) produces very large meshes & high RAM/VRAM usage.",
+            flush=True,
+        )
 
     t_start = time.time()
     prep_img, bg_mode = _preprocess_image(image_path, bg_remove, size=512)
@@ -356,7 +393,7 @@ def _run_inference(
 
     print(
         f"[TRIPOSG] device={device} dtype={dtype_name} steps={steps} "
-        f"cfg={guidance_scale} octree={octree_depth} decoder={decoder} bg={bg_mode}",
+        f"cfg={guidance_scale} octree={octree_depth} (dense={dense_depth}) decoder={decoder} bg={bg_mode}",
         flush=True,
     )
 
@@ -366,7 +403,6 @@ def _run_inference(
     except Exception:
         generator = torch.Generator().manual_seed(seed)
 
-    dense_depth = 7 if octree_depth >= 8 else octree_depth
     t_inf0 = time.time()
     with torch.inference_mode():
         result = pipe(
@@ -526,7 +562,7 @@ def main() -> None:
     parser.add_argument("--steps", type=int, default=35)
     parser.add_argument("--guidance-scale", type=float, default=7.0)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--octree-depth", type=int, default=8, choices=[7, 8, 9])
+    parser.add_argument("--octree-depth", type=int, default=8, choices=[7, 8, 9, 10])
     parser.add_argument("--decoder", choices=["hierarchical", "flash"], default="hierarchical")
     parser.add_argument("--bg-remove", choices=["auto", "rembg", "none"], default="auto")
     parser.add_argument("--device", choices=["auto", "cuda", "xpu", "mps", "cpu"], default="auto")
